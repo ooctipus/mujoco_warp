@@ -34,6 +34,9 @@ from mujoco_warp._src.types import SolverContext
 from mujoco_warp._src.warp_util import cache_kernel
 from mujoco_warp._src.warp_util import event_scope
 
+# Process active constraint rows in parallel without launching over padded capacity.
+_CONSTRAINT_ROW_LANES = 32
+
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _BLOCK_CHOLESKY_DIM = 32
@@ -1617,8 +1620,8 @@ def _solve_init_efc(
 def _solve_init_jaref_kernel(is_sparse: bool, nv: int, dofs_per_thread: int, compact: bool):
   COMPACT = compact
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
-  def kernel(
+  @wp.func
+  def process_row(
     # Data in:
     nefc_in: wp.array[int],
     qacc_in: wp.array2d[float],
@@ -1628,11 +1631,13 @@ def _solve_init_jaref_kernel(is_sparse: bool, nv: int, dofs_per_thread: int, com
     efc_J_in: wp.array3d[float],
     efc_aref_in: wp.array2d[float],
     dof_cdof_in: wp.array2d[int],
+    # In:
+    worldid: int,
+    efcid: int,
+    dofstart: int,
     # Out:
     ctx_Jaref_out: wp.array2d[float],
   ):
-    worldid, efcid, dofstart = wp.tid()
-
     if efcid >= nefc_in[worldid]:
       return
 
@@ -1665,6 +1670,37 @@ def _solve_init_jaref_kernel(is_sparse: bool, nv: int, dofs_per_thread: int, com
           wp.atomic_add(ctx_Jaref_out, worldid, efcid, jaref - efc_aref_in[worldid, efcid])
         else:
           wp.atomic_add(ctx_Jaref_out, worldid, efcid, jaref)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
+  def kernel(
+    # Data in:
+    nefc_in: wp.array[int],
+    qacc_in: wp.array2d[float],
+    efc_J_rownnz_in: wp.array2d[int],
+    efc_J_rowadr_in: wp.array2d[int],
+    efc_J_colind_in: wp.array3d[int],
+    efc_J_in: wp.array3d[float],
+    efc_aref_in: wp.array2d[float],
+    dof_cdof_in: wp.array2d[int],
+    # Out:
+    ctx_Jaref_out: wp.array2d[float],
+  ):
+    worldid, lane, dofstart = wp.tid()
+    for efcid in range(lane, min(nefc_in[worldid], ctx_Jaref_out.shape[1]), wp.static(_CONSTRAINT_ROW_LANES)):
+      process_row(
+        nefc_in,
+        qacc_in,
+        efc_J_rownnz_in,
+        efc_J_rowadr_in,
+        efc_J_colind_in,
+        efc_J_in,
+        efc_aref_in,
+        dof_cdof_in,
+        worldid,
+        efcid,
+        dofstart,
+        ctx_Jaref_out,
+      )
 
   return kernel
 
@@ -1707,8 +1743,8 @@ def _solve_init_search_cg_tiled(
 def _update_constraint_efc(track_changes: bool):
   TRACK_CHANGES = track_changes
 
-  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
-  def kernel(
+  @wp.func
+  def process_row(
     # Model:
     opt_impratio_invsqrt: wp.array[float],
     # Data in:
@@ -1724,6 +1760,8 @@ def _update_constraint_efc(track_changes: bool):
     efc_frictionloss_in: wp.array2d[float],
     nacon_in: wp.array[int],
     # In:
+    worldid: int,
+    efcid: int,
     ctx_Jaref_in: wp.array2d[float],
     ctx_ls_exhausted_in: wp.array[bool],
     ctx_done_in: wp.array[bool],
@@ -1735,8 +1773,6 @@ def _update_constraint_efc(track_changes: bool):
     quad_changed_count_out: wp.array[int],
     state_changed_count_out: wp.array[int],
   ):
-    worldid, efcid = wp.tid()
-
     if ctx_done_in[worldid]:
       return
 
@@ -1826,6 +1862,63 @@ def _update_constraint_efc(track_changes: bool):
       # changing the quadratic flag (or H); the fast path must still see them.
       if old_state != new_state:
         wp.atomic_add(state_changed_count_out, worldid, 1)
+
+  @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
+  def kernel(
+    # Model:
+    opt_impratio_invsqrt: wp.array[float],
+    # Data in:
+    ne_in: wp.array[int],
+    nf_in: wp.array[int],
+    nefc_in: wp.array[int],
+    contact_friction_in: wp.array[types.vec5],
+    contact_dim_in: wp.array[int],
+    contact_efc_address_in: wp.array2d[int],
+    efc_type_in: wp.array2d[int],
+    efc_id_in: wp.array2d[int],
+    efc_D_in: wp.array2d[float],
+    efc_frictionloss_in: wp.array2d[float],
+    nacon_in: wp.array[int],
+    # In:
+    ctx_Jaref_in: wp.array2d[float],
+    ctx_ls_exhausted_in: wp.array[bool],
+    ctx_done_in: wp.array[bool],
+    # Data out:
+    efc_force_out: wp.array2d[float],
+    efc_state_out: wp.array2d[int],
+    # Out:
+    quad_changed_ids_out: wp.array2d[int],
+    quad_changed_count_out: wp.array[int],
+    state_changed_count_out: wp.array[int],
+  ):
+    worldid, lane = wp.tid()
+    if ctx_done_in[worldid]:
+      return
+    for efcid in range(lane, min(max(1, nefc_in[worldid]), efc_state_out.shape[1]), wp.static(_CONSTRAINT_ROW_LANES)):
+      process_row(
+        opt_impratio_invsqrt,
+        ne_in,
+        nf_in,
+        nefc_in,
+        contact_friction_in,
+        contact_dim_in,
+        contact_efc_address_in,
+        efc_type_in,
+        efc_id_in,
+        efc_D_in,
+        efc_frictionloss_in,
+        nacon_in,
+        worldid,
+        efcid,
+        ctx_Jaref_in,
+        ctx_ls_exhausted_in,
+        ctx_done_in,
+        efc_force_out,
+        efc_state_out,
+        quad_changed_ids_out,
+        quad_changed_count_out,
+        state_changed_count_out,
+      )
 
   return kernel
 
@@ -2092,7 +2185,7 @@ def _update_constraint(
 
   wp.launch(
     _update_constraint_efc(track_changes),
-    dim=(d.nworld, d.njmax),
+    dim=(d.nworld, _CONSTRAINT_ROW_LANES),
     inputs=efc_inputs,
     outputs=[d.efc.force, d.efc.state, ctx.quad_changed_ids, ctx.quad_changed_count, ctx.state_changed_count],
   )
@@ -3602,7 +3695,7 @@ def init_context(m: types.Model, d: types.Data, ctx: SolverContext | InverseCont
     threads_per_efc = 1
   wp.launch(
     _solve_init_jaref_kernel(sc or m.is_sparse, m.nv, dofs_per_thread, sc),
-    dim=(d.nworld, d.njmax, threads_per_efc),
+    dim=(d.nworld, _CONSTRAINT_ROW_LANES, threads_per_efc),
     inputs=[d.nefc, d.qacc, dj.efc.J_rownnz, dj.efc.J_rowadr, dj.efc.J_colind, dj.efc.J, d.efc.aref, dj.dof_cdof],
     outputs=[ctx.Jaref],
   )
