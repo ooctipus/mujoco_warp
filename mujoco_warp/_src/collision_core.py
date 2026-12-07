@@ -981,13 +981,14 @@ def allocate_multiccd_scratch(ctx: CollisionContext, naccdmax: int, npolygonmax:
   existing_deg = ctx.multiccd_n1.shape[1] if ctx.multiccd_n1 is not None else -1
   if (
     ctx.multiccd_polygon is not None
-    and naccdmax <= existing_ccd
+    and wp.upper_bound(naccdmax) <= existing_ccd
     and npolygonmax <= existing_poly
     and nmeshdegmax <= existing_deg
   ):
     return
 
-  naccdmax = max(naccdmax, max(existing_ccd, 0))
+  if existing_ccd > wp.upper_bound(naccdmax):
+    naccdmax = existing_ccd
   npolygonmax = max(npolygonmax, max(existing_poly, 0))
   nmeshdegmax = max(nmeshdegmax, max(existing_deg, 0))
   ctx.multiccd_polygon = wp.empty(shape=(naccdmax, 2 * npolygonmax), dtype=wp.vec3)
@@ -1029,11 +1030,11 @@ def flex_bvh_refit(
   bvh_upper_out[worldid, nodeid] = wp.max(bvh_upper_out[worldid, child1], bvh_upper_out[worldid, child2])
 
 
-def create_collision_context(naconmax: int) -> CollisionContext:
+def create_collision_context(naconmax: int, *, device=None) -> CollisionContext:
   """Create a CollisionContext with allocated arrays."""
   return CollisionContext(
-    collision_pair=wp.empty(naconmax, dtype=wp.vec2i),
-    collision_pairid=wp.empty(naconmax, dtype=wp.vec2i),
-    collision_worldid=wp.empty(naconmax, dtype=int),
+    collision_pair=wp.empty(naconmax, dtype=wp.vec2i, device=device),
+    collision_pairid=wp.empty(naconmax, dtype=wp.vec2i, device=device),
+    collision_worldid=wp.empty(naconmax, dtype=int, device=device),
     ncollision_inc=wp.empty(1, dtype=int),
   )

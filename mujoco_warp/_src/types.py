@@ -415,11 +415,13 @@ class SleepPolicy(enum.IntEnum):
     AUTO: compiler chooses sleep policy
     AUTO_NEVER: compiler sleep policy: never
     AUTO_ALLOWED: compiler sleep policy: allowed
+    ALWAYS: per-world sleep policy: permanently asleep (requires sleep and island flags).
   """
 
   AUTO = mujoco.mjtSleepPolicy.mjSLEEP_AUTO
   AUTO_NEVER = mujoco.mjtSleepPolicy.mjSLEEP_AUTO_NEVER
   AUTO_ALLOWED = mujoco.mjtSleepPolicy.mjSLEEP_AUTO_ALLOWED
+  ALWAYS = 6
   # unsupported: NEVER, ALLOWED, INIT
 
 
@@ -1343,6 +1345,9 @@ class Callback:
     act_bias: custom actuator biases, writes to ``Data.actuator_force``
     sensor: custom sensors, writes to ``Data.sensordata``
     contactfilter: custom contact filtering, writes to ``Data.contact``
+    collision: external collision provider ``(model, data, awake_prev=None)``. Requires
+      ``run_collision_detection=False``. Replaces contacts on the first pass; appends only
+      newly awakened pairs on the second pass. Runs after kinematics, before constraints.
   """
 
   passive: Callable | None = None
@@ -1352,6 +1357,7 @@ class Callback:
   act_bias: Callable | None = None
   sensor: Callable | None = None
   contactfilter: Callable | None = None
+  collision: Callable | None = None
 
 
 @dataclasses.dataclass
@@ -3079,9 +3085,10 @@ class Data:
   nxn_awake_tp_prefix: array("nworld", "nnxn_awake_tp_prefix", int)
 
   # warp only fields:
-  nworld: int
-  naconmax: int
-  naccdmax: int
+  # Concrete descriptors allocate storage; prepared execution may borrow count operands.
+  nworld: int | wp.CountParameter
+  naconmax: int | wp.CountParameter
+  naccdmax: int | wp.CountParameter
   njmax: int
   nvmax: int
   nvmax_pad: int
@@ -3124,8 +3131,8 @@ class InverseContext:
   state_changed_count: wp.array[int]
   ls_exhausted: wp.array[bool]
   # the full-coordinate Data, set by solve_compact (None natively)
-  compact_m_full: Optional["Model"] = None
-  compact_d_full: Optional["Data"] = None
+  compact_m_full: Optional["Model"] = dataclasses.field(default=None, metadata={"array_fields": False})
+  compact_d_full: Optional["Data"] = dataclasses.field(default=None, metadata={"array_fields": False})
   # discrete integrator effective-metric scratch (see SolverContext)
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
@@ -3161,10 +3168,10 @@ class SolverContext:
   quad_changed_count: wp.array[int]
   inertia_scale: wp.array[float]
   # the full-coordinate Data, set by solve_compact (None natively)
-  compact_m_full: Optional["Model"] = None
-  compact_d_full: Optional["Data"] = None
   nsolving: Optional[wp.array] = None
   qfrc_smooth_eff: Optional[wp.array] = None
+  compact_m_full: Optional["Model"] = dataclasses.field(default=None, metadata={"array_fields": False})
+  compact_d_full: Optional["Data"] = dataclasses.field(default=None, metadata={"array_fields": False})
   # discrete integrator effective-metric scratch built before the solver loop, which may run
   # inside wp.capture_while where memory cannot be allocated (None otherwise)
   efm_con: Optional[tuple] = None

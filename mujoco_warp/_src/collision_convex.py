@@ -1298,7 +1298,7 @@ def _ccd_scratch_rows(m: Model, d: Data) -> int:
     return d.naccdmax
   # a thread of the CCD kernel finishes a candidate before it takes the next, so a row per thread
   # of the grid its launch bounds guarantee is enough
-  return min(d.naccdmax, _CCD_OVERSUBSCRIBE_WAVES * m.block_dim.convex_ccd * _CCD_MIN_BLOCKS * device.sm_count)
+  return min(wp.upper_bound(d.naccdmax), _CCD_OVERSUBSCRIBE_WAVES * m.block_dim.convex_ccd * _CCD_MIN_BLOCKS * device.sm_count)
 
 
 def _convex_scratch_dims(m: Model, collision_table: list[tuple[GeomType, GeomType]]) -> Tuple[int, int, bool, int, int]:
@@ -1338,7 +1338,7 @@ def prepare_convex_context(m: Model, d: Data, ctx: CollisionContext, collision_t
 
 
 @event_scope
-def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table: list[tuple[GeomType, GeomType]]):
+def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table):
   """Runs narrowphase collision detection for convex geom pairs.
 
   This function handles collision detection for pairs of convex geometries that were
@@ -1354,7 +1354,7 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
   computations for non-existent pair types.
   """
 
-  def _pair_count(p1: int, p2: int) -> Tuple[int, int]:
+  def _pair_count(p1, p2):
     idx = upper_trid_index(len(GeomType), p1, p2)
     return m.geom_pair_type_count[idx], idx
 
@@ -1480,8 +1480,8 @@ def convex_narrowphase(m: Model, d: Data, ctx: CollisionContext, collision_table
         m.block_dim.convex_ccd,
         int(m.opt.warn_overflow),
       )
-      ccd_grid = ccd_grid_size(ccd_k, d.naconmax, d.ncollision.device)
-      if ctx.epa_vert.shape[0] < d.naccdmax:
+      ccd_grid = ccd_grid_size(ccd_k, wp.upper_bound(d.naconmax), d.ncollision.device)
+      if ctx.epa_vert.shape[0] < wp.upper_bound(d.naccdmax):
         # a scratch row per thread
         ccd_grid = min(ccd_grid, ctx.epa_vert.shape[0])
       wp.launch(

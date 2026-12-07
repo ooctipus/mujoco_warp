@@ -49,6 +49,8 @@ from mujoco_warp._src.types import DisableBit
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import GeomType
 from mujoco_warp._src.types import Model
+from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import SleepPolicy
 from mujoco_warp._src.types import SleepState
 from mujoco_warp._src.types import mat23
 from mujoco_warp._src.types import mat63
@@ -314,12 +316,12 @@ def _obb_filter(
 
 def _broadphase_filter(
   opt_broadphase_filter: int,
-  ngeom_aabb: int,
-  ngeom_rbound: int,
-  ngeom_margin: int,
-  ngeom_gap: int,
-  npair_margin: int,
-  npair_gap: int,
+  batched_geom_aabb: bool,
+  batched_geom_rbound: bool,
+  batched_geom_margin: bool,
+  batched_geom_gap: bool,
+  batched_pair_margin: bool,
+  batched_pair_gap: bool,
   enable_speculative: bool = False,
 ):
   @wp.func
@@ -349,19 +351,19 @@ def _broadphase_filter(
     # 4: aabb
     # 8: obb
 
-    rbound_id = worldid % ngeom_rbound if wp.static(ngeom_rbound > 1) else 0
+    rbound_id = worldid % geom_rbound.shape[0] if wp.static(batched_geom_rbound) else 0
     rbound1, rbound2 = geom_rbound[rbound_id, geom1], geom_rbound[rbound_id, geom2]  # kernel_analyzer: ignore
     effective_margin1 = float(0.0)
     effective_margin2 = float(0.0)
     if pairid >= 0:
       # explicit contact pairs use the pair margin and gap (the filters use the sum of the margins)
-      pair_margin_id = worldid % npair_margin if wp.static(npair_margin > 1) else 0
-      pair_gap_id = worldid % npair_gap if wp.static(npair_gap > 1) else 0
+      pair_margin_id = worldid % pair_margin.shape[0] if wp.static(batched_pair_margin) else 0
+      pair_gap_id = worldid % pair_gap.shape[0] if wp.static(batched_pair_gap) else 0
       effective_margin1 = pair_margin[pair_margin_id, pairid] + pair_gap[pair_gap_id, pairid]  # kernel_analyzer: ignore
     else:
-      margin_id = worldid % ngeom_margin if wp.static(ngeom_margin > 1) else 0
+      margin_id = worldid % geom_margin.shape[0] if wp.static(batched_geom_margin) else 0
       margin1, margin2 = geom_margin[margin_id, geom1], geom_margin[margin_id, geom2]  # kernel_analyzer: ignore
-      gap_id = worldid % ngeom_gap if wp.static(ngeom_gap > 1) else 0
+      gap_id = worldid % geom_gap.shape[0] if wp.static(batched_geom_gap) else 0
       gap1, gap2 = geom_gap[gap_id, geom1], geom_gap[gap_id, geom2]  # kernel_analyzer: ignore
       effective_margin1 = margin1 + gap1
       effective_margin2 = margin2 + gap2
@@ -379,7 +381,7 @@ def _broadphase_filter(
       s1_raw = geom_sweep_in[worldid, geom1]
       s2_raw = geom_sweep_in[worldid, geom2]
       if s1_raw > 0.0 or s2_raw > 0.0:
-        aabb_id_s = worldid % ngeom_aabb if wp.static(ngeom_aabb > 1) else 0
+        aabb_id_s = worldid % geom_aabb.shape[0] if wp.static(batched_geom_aabb) else 0
         size1 = geom_aabb[aabb_id_s, geom1, 1]  # kernel_analyzer: ignore
         size2 = geom_aabb[aabb_id_s, geom2, 1]  # kernel_analyzer: ignore
         aabb_loaded = True
@@ -419,7 +421,7 @@ def _broadphase_filter(
         ):
           return False
       if wp.static(opt_broadphase_filter & (BroadphaseFilter.AABB | BroadphaseFilter.OBB)):
-        aabb_id = worldid % ngeom_aabb if wp.static(ngeom_aabb > 1) else 0
+        aabb_id = worldid % geom_aabb.shape[0] if wp.static(batched_geom_aabb) else 0
         center1, center2 = geom_aabb[aabb_id, geom1, 0], geom_aabb[aabb_id, geom2, 0]  # kernel_analyzer: ignore
         if wp.static(enable_speculative):
           if not aabb_loaded:
@@ -466,6 +468,7 @@ def _add_geom_pair(
   pairid: wp.vec2i,
   # Data out:
   ncollision_out: wp.array[int],
+  overflow_out: wp.array[int],
   # Out:
   collision_pair_out: wp.array[wp.vec2i],
   collision_pairid_out: wp.array[wp.vec2i],
@@ -474,6 +477,7 @@ def _add_geom_pair(
   cid = wp.atomic_add(ncollision_out, 0, 1)  # kernel_analyzer: ignore[atomic]
 
   if cid >= naconmax_in:
+    wp.atomic_or(overflow_out, worldid, wp.static(OverflowType.BROADPHASE))
     return
 
   if type1 > type2:
@@ -507,7 +511,7 @@ def _geom_surface_velocity(
 
 
 @cache_kernel
-def _sap_pair_margin(npair_margin: int, npair_gap: int):
+def _sap_pair_margin(batched_pair_margin: bool, batched_pair_gap: bool):
   @wp.kernel(module="unique", enable_backward=False, grid_stride=False)
   def sap_pair_margin(
     # Model:
@@ -519,8 +523,8 @@ def _sap_pair_margin(npair_margin: int, npair_gap: int):
     geom_pair_margin_out: wp.array2d[float],
   ):
     batchid, pairid = wp.tid()
-    pair_margin_id = batchid % npair_margin if wp.static(npair_margin > 1) else 0
-    pair_gap_id = batchid % npair_gap if wp.static(npair_gap > 1) else 0
+    pair_margin_id = batchid % pair_margin.shape[0] if wp.static(batched_pair_margin) else 0
+    pair_gap_id = batchid % pair_gap.shape[0] if wp.static(batched_pair_gap) else 0
     margin = pair_margin[pair_margin_id, pairid] + pair_gap[pair_gap_id, pairid]  # kernel_analyzer: ignore
     wp.atomic_max(geom_pair_margin_out, batchid, pair_geom1[pairid], margin)  # kernel_analyzer: ignore[atomic]
     wp.atomic_max(geom_pair_margin_out, batchid, pair_geom2[pairid], margin)  # kernel_analyzer: ignore[atomic]
@@ -531,8 +535,8 @@ def _sap_pair_margin(npair_margin: int, npair_gap: int):
 @cache_kernel
 def _sap_project(
   opt_broadphase: int,
-  ngeom_dataid: int,
-  ngeom_pair_margin: int,
+  batched_geom_dataid: bool,
+  batched_geom_pair_margin: bool,
   check_woke: bool = False,
   enable_speculative: bool = False,
 ):
@@ -575,9 +579,9 @@ def _sap_project(
         projection_upper_out[worldid, geomid] = -MJ_MAXVAL
         return
 
-    if wp.static(ngeom_dataid > 1):
+    if wp.static(batched_geom_dataid):
       # an inverted interval at the end of the axis: no bounded geom sweeps over a missing mesh
-      if _mesh_missing(geom_dataid, geomid, geom_type[geomid], worldid % ngeom_dataid):
+      if _mesh_missing(geom_dataid, geomid, geom_type[geomid], worldid % geom_dataid.shape[0]):
         projection_lower_out[worldid, geomid] = MJ_MAXVAL
         projection_upper_out[worldid, geomid] = -MJ_MAXVAL
         return
@@ -592,7 +596,7 @@ def _sap_project(
 
     margin = geom_margin[worldid % geom_margin.shape[0], geomid] + geom_gap[worldid % geom_gap.shape[0], geomid]
     # explicit contact pairs use the pair margin and gap, which can exceed the geom margins
-    pair_margin_id = worldid % ngeom_pair_margin if wp.static(ngeom_pair_margin > 1) else 0
+    pair_margin_id = worldid % geom_pair_margin_in.shape[0] if wp.static(batched_geom_pair_margin) else 0
     radius = rbound + wp.max(margin, geom_pair_margin_in[pair_margin_id, geomid])
     center = wp.dot(direction_in, xpos)
 
@@ -616,6 +620,9 @@ def _sap_project(
 def _skip_sleep_pair_body(incremental: bool):
   @wp.func
   def func(
+    # Model:
+    body_treeid: wp.array[int],
+    tree_sleep_policy: wp.array2d[int],
     # Data in:
     body_awake_in: wp.array2d[int],
     # In:
@@ -624,6 +631,12 @@ def _skip_sleep_pair_body(incremental: bool):
     b1: int,
     b2: int,
   ) -> bool:
+    t1, t2 = body_treeid[b1], body_treeid[b2]
+    policy_world = worldid % tree_sleep_policy.shape[0]
+    if (t1 >= 0 and tree_sleep_policy[policy_world, t1] == SleepPolicy.ALWAYS) or (
+      t2 >= 0 and tree_sleep_policy[policy_world, t2] == SleepPolicy.ALWAYS
+    ):
+      return True
     s1 = body_awake_in[worldid, b1]
     s2 = body_awake_in[worldid, b2]
     if s1 != SleepState.AWAKE and s2 != SleepState.AWAKE:
@@ -643,6 +656,8 @@ def _skip_sleep_pair(incremental: bool):
   @wp.func
   def func(
     # Model:
+    body_treeid: wp.array[int],
+    tree_sleep_policy: wp.array2d[int],
     geom_bodyid: wp.array[int],
     # Data in:
     body_awake_in: wp.array2d[int],
@@ -653,7 +668,13 @@ def _skip_sleep_pair(incremental: bool):
     geom2: int,
   ) -> bool:
     return wp.static(_skip_sleep_pair_body(incremental))(
-      body_awake_in, body_awake_prev_in, worldid, geom_bodyid[geom1], geom_bodyid[geom2]
+      body_treeid,
+      tree_sleep_policy,
+      body_awake_in,
+      body_awake_prev_in,
+      worldid,
+      geom_bodyid[geom1],
+      geom_bodyid[geom2],
     )
 
   return func
@@ -662,13 +683,13 @@ def _skip_sleep_pair(incremental: bool):
 @cache_kernel
 def _sap_broadphase(
   opt_broadphase_filter: int,
-  ngeom_aabb: int,
-  ngeom_rbound: int,
-  ngeom_margin: int,
-  ngeom_gap: int,
-  npair_margin: int,
-  npair_gap: int,
-  ngeom_dataid: int,
+  batched_geom_aabb: bool,
+  batched_geom_rbound: bool,
+  batched_geom_margin: bool,
+  batched_geom_gap: bool,
+  batched_pair_margin: bool,
+  batched_pair_gap: bool,
+  batched_geom_dataid: bool,
   enable_sleep: bool = False,
   incremental: bool = False,
   check_woke: bool = False,
@@ -678,6 +699,8 @@ def _sap_broadphase(
   def kernel(
     # Model:
     ngeom: int,
+    body_treeid: wp.array[int],
+    tree_sleep_policy: wp.array2d[int],
     geom_type: wp.array[int],
     geom_bodyid: wp.array[int],
     geom_dataid: wp.array2d[int],
@@ -704,6 +727,7 @@ def _sap_broadphase(
     geom_sweep_in: wp.array2d[float],
     # Data out:
     ncollision_out: wp.array[int],
+    overflow_out: wp.array[int],
     # Out:
     collision_pair_out: wp.array[wp.vec2i],
     collision_pairid_out: wp.array[wp.vec2i],
@@ -757,13 +781,15 @@ def _sap_broadphase(
       type1 = geom_type[geom1]
       type2 = geom_type[geom2]
 
-      if wp.static(ngeom_dataid > 1):
-        dataid_id = worldid % ngeom_dataid
+      if wp.static(batched_geom_dataid):
+        dataid_id = worldid % geom_dataid.shape[0]
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
           continue
 
       if wp.static(enable_sleep and not incremental):
         if wp.static(_skip_sleep_pair(incremental))(
+          body_treeid,
+          tree_sleep_policy,
           geom_bodyid,
           body_awake_in,
           body_awake_prev_in,
@@ -777,12 +803,12 @@ def _sap_broadphase(
         wp.static(
           _broadphase_filter(
             opt_broadphase_filter,
-            ngeom_aabb,
-            ngeom_rbound,
-            ngeom_margin,
-            ngeom_gap,
-            npair_margin,
-            npair_gap,
+            batched_geom_aabb,
+            batched_geom_rbound,
+            batched_geom_margin,
+            batched_geom_gap,
+            batched_pair_margin,
+            batched_pair_gap,
             enable_speculative,
           )
         )(
@@ -814,6 +840,7 @@ def _sap_broadphase(
           worldid,
           pairid,
           ncollision_out,
+          overflow_out,
           collision_pair_out,
           collision_pairid_out,
           collision_worldid_out,
@@ -980,13 +1007,13 @@ def sap_broadphase(
   wp.launch(
     kernel=_sap_broadphase(
       m.opt.broadphase_filter,
-      m.geom_aabb.shape[0],
-      m.geom_rbound.shape[0],
-      m.geom_margin.shape[0],
-      m.geom_gap.shape[0],
-      m.pair_margin.shape[0],
-      m.pair_gap.shape[0],
-      m.geom_dataid.shape[0],
+      m.geom_aabb.shape[0] > 1,
+      m.geom_rbound.shape[0] > 1,
+      m.geom_margin.shape[0] > 1,
+      m.geom_gap.shape[0] > 1,
+      m.pair_margin.shape[0] > 1,
+      m.pair_gap.shape[0] > 1,
+      m.geom_dataid.shape[0] > 1,
       enable_sleep,
       incremental,
       check_woke,
@@ -995,6 +1022,8 @@ def sap_broadphase(
     dim=nsweep,
     inputs=[
       m.ngeom,
+      m.body_treeid,
+      m.tree_sleep_policy,
       m.geom_type,
       m.geom_bodyid,
       m.geom_dataid,
@@ -1020,6 +1049,7 @@ def sap_broadphase(
     ],
     outputs=[
       d.ncollision,
+      d.overflow,
       ctx.collision_pair,
       ctx.collision_pairid,
       ctx.collision_worldid,
@@ -1030,13 +1060,13 @@ def sap_broadphase(
 @cache_kernel
 def _nxn_broadphase(
   opt_broadphase_filter: int,
-  ngeom_aabb: int,
-  ngeom_rbound: int,
-  ngeom_margin: int,
-  ngeom_gap: int,
-  npair_margin: int,
-  npair_gap: int,
-  ngeom_dataid: int,
+  batched_geom_aabb: bool,
+  batched_geom_rbound: bool,
+  batched_geom_margin: bool,
+  batched_geom_gap: bool,
+  batched_pair_margin: bool,
+  batched_pair_gap: bool,
+  batched_geom_dataid: bool,
   enable_sleep: bool = False,
   incremental: bool = False,
   check_woke: bool = False,
@@ -1045,6 +1075,8 @@ def _nxn_broadphase(
   @wp.kernel(module="unique", enable_backward=False, grid_stride=True)
   def kernel(
     # Model:
+    body_treeid: wp.array[int],
+    tree_sleep_policy: wp.array2d[int],
     geom_type: wp.array[int],
     geom_dataid: wp.array2d[int],
     geom_aabb: wp.array3d[wp.vec3],
@@ -1068,6 +1100,7 @@ def _nxn_broadphase(
     geom_sweep_in: wp.array2d[float],
     # Data out:
     ncollision_out: wp.array[int],
+    overflow_out: wp.array[int],
     # Out:
     collision_pair_out: wp.array[wp.vec2i],
     collision_pairid_out: wp.array[wp.vec2i],
@@ -1081,6 +1114,8 @@ def _nxn_broadphase(
     if wp.static(enable_sleep):
       bodies = nxn_geom_pair_body[elementid]
       if wp.static(_skip_sleep_pair_body(incremental))(
+        body_treeid,
+        tree_sleep_policy,
         body_awake_in,
         body_awake_prev_in,
         worldid,
@@ -1096,8 +1131,8 @@ def _nxn_broadphase(
     type1 = geom_type[geom1]
     type2 = geom_type[geom2]
 
-    if wp.static(ngeom_dataid > 1):
-      dataid_id = worldid % ngeom_dataid
+    if wp.static(batched_geom_dataid):
+      dataid_id = worldid % geom_dataid.shape[0]
       if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
         return
 
@@ -1106,12 +1141,12 @@ def _nxn_broadphase(
       wp.static(
         _broadphase_filter(
           opt_broadphase_filter,
-          ngeom_aabb,
-          ngeom_rbound,
-          ngeom_margin,
-          ngeom_gap,
-          npair_margin,
-          npair_gap,
+          batched_geom_aabb,
+          batched_geom_rbound,
+          batched_geom_margin,
+          batched_geom_gap,
+          batched_pair_margin,
+          batched_pair_gap,
           enable_speculative,
         )
       )(
@@ -1143,6 +1178,7 @@ def _nxn_broadphase(
         worldid,
         pairid,
         ncollision_out,
+        overflow_out,
         collision_pair_out,
         collision_pairid_out,
         collision_worldid_out,
@@ -1154,13 +1190,13 @@ def _nxn_broadphase(
 @cache_kernel
 def _nxn_broadphase_awake(
   opt_broadphase_filter: int,
-  ngeom_aabb: int,
-  ngeom_rbound: int,
-  ngeom_margin: int,
-  ngeom_gap: int,
-  npair_margin: int,
-  npair_gap: int,
-  ngeom_dataid: int,
+  batched_geom_aabb: bool,
+  batched_geom_rbound: bool,
+  batched_geom_margin: bool,
+  batched_geom_gap: bool,
+  batched_pair_margin: bool,
+  batched_pair_gap: bool,
+  batched_geom_dataid: bool,
   enable_speculative: bool = False,
 ):
   @wp.kernel(module="unique", enable_backward=False)
@@ -1190,6 +1226,7 @@ def _nxn_broadphase_awake(
     nchunk_in: int,
     # Data out:
     ncollision_out: wp.array[int],
+    overflow_out: wp.array[int],
     # Out:
     collision_pair_out: wp.array[wp.vec2i],
     collision_pairid_out: wp.array[wp.vec2i],
@@ -1220,8 +1257,8 @@ def _nxn_broadphase_awake(
       type1 = geom_type[geom1]
       type2 = geom_type[geom2]
 
-      if wp.static(ngeom_dataid > 1):
-        dataid_id = worldid % ngeom_dataid
+      if wp.static(batched_geom_dataid):
+        dataid_id = worldid % geom_dataid.shape[0]
         if _mesh_missing(geom_dataid, geom1, type1, dataid_id) or _mesh_missing(geom_dataid, geom2, type2, dataid_id):
           continue
 
@@ -1230,12 +1267,12 @@ def _nxn_broadphase_awake(
         wp.static(
           _broadphase_filter(
             opt_broadphase_filter,
-            ngeom_aabb,
-            ngeom_rbound,
-            ngeom_margin,
-            ngeom_gap,
-            npair_margin,
-            npair_gap,
+            batched_geom_aabb,
+            batched_geom_rbound,
+            batched_geom_margin,
+            batched_geom_gap,
+            batched_pair_margin,
+            batched_pair_gap,
             enable_speculative,
           )
         )(
@@ -1267,6 +1304,7 @@ def _nxn_broadphase_awake(
           worldid,
           pairid,
           ncollision_out,
+          overflow_out,
           collision_pair_out,
           collision_pairid_out,
           collision_worldid_out,
@@ -1381,17 +1419,17 @@ def nxn_broadphase(
   npair = m.nxn_geom_pair_filtered.shape[0]
   if enable_sleep and not incremental and ntreepair > 0 and ntreepair <= d.nxn_awake_tp_id.shape[1] and npair > 0:
     sleep.update_awake_treepairs(m, d, if_uninitialized=not update_awake_treepairs)
-    nchunk = max(1, min(-(-1024 // d.nworld), -(-npair // m.block_dim.nxn_broadphase)))
+    nchunk = max(1, min(-(-1024 // max(1, wp.upper_bound(d.nworld))), -(-npair // m.block_dim.nxn_broadphase)))
     wp.launch_tiled(
       _nxn_broadphase_awake(
         m.opt.broadphase_filter,
-        m.geom_aabb.shape[0],
-        m.geom_rbound.shape[0],
-        m.geom_margin.shape[0],
-        m.geom_gap.shape[0],
-        m.pair_margin.shape[0],
-        m.pair_gap.shape[0],
-        m.geom_dataid.shape[0],
+        m.geom_aabb.shape[0] > 1,
+        m.geom_rbound.shape[0] > 1,
+        m.geom_margin.shape[0] > 1,
+        m.geom_gap.shape[0] > 1,
+        m.pair_margin.shape[0] > 1,
+        m.pair_gap.shape[0] > 1,
+        m.geom_dataid.shape[0] > 1,
         enable_speculative,
       ),
       dim=(d.nworld, nchunk),
@@ -1420,6 +1458,7 @@ def nxn_broadphase(
       ],
       outputs=[
         d.ncollision,
+        d.overflow,
         ctx.collision_pair,
         ctx.collision_pairid,
         ctx.collision_worldid,
@@ -1429,13 +1468,13 @@ def nxn_broadphase(
 
   kernel = _nxn_broadphase(
     m.opt.broadphase_filter,
-    m.geom_aabb.shape[0],
-    m.geom_rbound.shape[0],
-    m.geom_margin.shape[0],
-    m.geom_gap.shape[0],
-    m.pair_margin.shape[0],
-    m.pair_gap.shape[0],
-    m.geom_dataid.shape[0],
+    m.geom_aabb.shape[0] > 1,
+    m.geom_rbound.shape[0] > 1,
+    m.geom_margin.shape[0] > 1,
+    m.geom_gap.shape[0] > 1,
+    m.pair_margin.shape[0] > 1,
+    m.pair_gap.shape[0] > 1,
+    m.geom_dataid.shape[0] > 1,
     enable_sleep,
     incremental,
     check_woke,
@@ -1448,6 +1487,8 @@ def nxn_broadphase(
     block_dim=m.block_dim.nxn_broadphase,
     max_blocks=8 * block_size * min_grid_size // m.block_dim.nxn_broadphase,
     inputs=[
+      m.body_treeid,
+      m.tree_sleep_policy,
       m.geom_type,
       m.geom_dataid,
       m.geom_aabb,
@@ -1470,6 +1511,7 @@ def nxn_broadphase(
     ],
     outputs=[
       d.ncollision,
+      d.overflow,
       ctx.collision_pair,
       ctx.collision_pairid,
       ctx.collision_worldid,
@@ -1528,8 +1570,8 @@ def prepare_collision_context(m: Model, d: Data) -> CollisionContext:
   ctx = create_collision_context(d.naconmax)
   if m.opt.enableflags & EnableBit.SLEEP:
     ctx.woke = wp.empty(1, dtype=int)
-    ctx.awake_prev = wp.empty_like(d.body_awake)
-  if d.naconmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
+    ctx.awake_prev = wp.empty((d.nworld, m.nbody), dtype=int)
+  if wp.upper_bound(d.naconmax) > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT)):
     convex_pairs, _ = _collision_table_pairs(m)
     if speculative_enabled(m):
       prepare_speculative_context(m, d, ctx, convex_pairs)
@@ -1600,7 +1642,7 @@ def collision(
     ctx.sap_sort_index = None
     ctx.sap_cumulative_sum = None
 
-  if d.naconmax == 0 or m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT):
+  if wp.upper_bound(d.naconmax) == 0 or m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT):
     d.nacon.zero_()
     return
 
@@ -1619,9 +1661,9 @@ def collision(
     d.nacon.zero_()
     d_col = d
     if m.nflex > 0:
-      d.contact.flex.fill_(wp.vec2i(-1, -1))
-      d.contact.elem.fill_(wp.vec2i(-1, -1))
-      d.contact.vert.fill_(wp.vec2i(-1, -1))
+      d.contact.flex.fill_(wp.vec2i(-1, -1), extent=(d.naconmax,))
+      d.contact.elem.fill_(wp.vec2i(-1, -1), extent=(d.naconmax,))
+      d.contact.vert.fill_(wp.vec2i(-1, -1), extent=(d.naconmax,))
 
   if m.opt.broadphase == BroadphaseType.NXN:
     nxn_broadphase(m, d_col, ctx, awake_prev, woke=woke, update_awake_treepairs=update_awake_treepairs)

@@ -2456,7 +2456,7 @@ def eval_rod_chains(m: Model, d: Data):
   if m.nflex == 0:
     return
   if m.nflexrodedge == 0:
-    d.flex_rod_chain_ok.zero_()
+    d.flex_rod_chain_ok.zero_(extent=(d.nworld, *d.flex_rod_chain_ok.shape[1:]))
     return
   wp.launch(
     _eval_rod_chains,
@@ -3075,7 +3075,7 @@ def flex_hessian(m: Model, d: Data):
       ],
       outputs=[d.flexvert_hessian],
     )
-  d.flex_hessian_valid.fill_(True)
+  d.flex_hessian_valid.fill_(True, extent=(d.nworld,))
 
 
 @wp.func
@@ -7056,11 +7056,11 @@ def passive(m: Model, d: Data, efm_con: Optional[tuple] = None):
   dsbl_damper = m.opt.disableflags & DisableBit.DAMPER
 
   if dsbl_spring and dsbl_damper:
-    d.qfrc_spring.zero_()
-    d.qfrc_damper.zero_()
-    d.qfrc_gravcomp.zero_()
-    d.qfrc_fluid.zero_()
-    d.qfrc_passive.zero_()
+    d.qfrc_spring.zero_(extent=(d.nworld, *d.qfrc_spring.shape[1:]))
+    d.qfrc_damper.zero_(extent=(d.nworld, *d.qfrc_damper.shape[1:]))
+    d.qfrc_gravcomp.zero_(extent=(d.nworld, *d.qfrc_gravcomp.shape[1:]))
+    d.qfrc_fluid.zero_(extent=(d.nworld, *d.qfrc_fluid.shape[1:]))
+    d.qfrc_passive.zero_(extent=(d.nworld, *d.qfrc_passive.shape[1:]))
     return
 
   wp.launch(
@@ -7322,7 +7322,7 @@ def passive(m: Model, d: Data, efm_con: Optional[tuple] = None):
       outputs=[d.qfrc_gravcomp],
     )
   else:
-    d.qfrc_gravcomp.zero_()
+    d.qfrc_gravcomp.zero_(extent=(d.nworld, *d.qfrc_gravcomp.shape[1:]))
 
   # Launch passive interp kernel for interpolated flex (trilinear/quadratic)
   if m.nflex and m.nflexintcell > 0:
@@ -7405,7 +7405,7 @@ def passive(m: Model, d: Data, efm_con: Optional[tuple] = None):
   if m.has_fluid:
     _fluid(m, d)
 
-  d.qfrc_adhesion.zero_()
+  d.qfrc_adhesion.zero_(extent=(d.nworld, *d.qfrc_adhesion.shape[1:]))
   if m.flg_adhesion and (not (m.opt.disableflags & DisableBit.CONTACT)) and m.nv > 0:
     wp.launch(
       _qfrc_adhesion(m.nv if det_atomics else 0, det_atomics),

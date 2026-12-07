@@ -1061,7 +1061,7 @@ def _flex_rod_ref(
 @event_scope
 def flex(m: Model, d: Data):
   if m.nflex > 0:
-    d.flex_hessian_valid.zero_()
+    d.flex_hessian_valid.zero_(extent=(d.nworld, *d.flex_hessian_valid.shape[1:]))
   # Compute node positions first (needed for interpolated vertex positions)
   wp.launch(
     _flex_nodes,
@@ -2154,7 +2154,7 @@ def _cacc_world(
 
 def _rne_cacc_world(m: Model, d: Data):
   if m.opt.disableflags & DisableBit.GRAVITY:
-    d.cacc.zero_()
+    d.cacc.zero_(extent=(d.nworld, *d.cacc.shape[1:]))
   else:
     wp.launch(_cacc_world, dim=[d.nworld], inputs=[m.opt.gravity], outputs=[d.cacc])
 
@@ -4296,8 +4296,8 @@ def transmission(m: Model, d: Data):
   and tendon transmissions.
   """
   # TODO(team): investigate pre-computing moment_rownnz, moment_rowadr, moment_colind
-  moment_nnz = wp.zeros((d.nworld,), dtype=int)
-
+  moment_nnz = wp.empty((d.nworld,), dtype=int, device=d.qpos.device)
+  moment_nnz.zero_(extent=(d.nworld, *moment_nnz.shape[1:]))
   wp.launch(
     _transmission(bool(m.opt.deterministic & DeterminismType.ATOMICS)),
     dim=(d.nworld, m.nactuator),
@@ -4336,7 +4336,8 @@ def transmission(m: Model, d: Data):
 
   if m.nacttrnbody:
     # compute moments
-    ncon = wp.zeros((d.nworld, m.nacttrnbody), dtype=int)
+    body_ncon = wp.empty((d.nworld, m.nacttrnbody), dtype=int, device=d.qpos.device)
+    body_ncon.zero_(extent=(d.nworld, *body_ncon.shape[1:]))
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     flg_speculative = speculative_enabled(m)
@@ -4377,14 +4378,14 @@ def transmission(m: Model, d: Data):
         d.nacon,
         m.is_sparse,
       ],
-      outputs=[d.actuator_moment, ncon],
+      outputs=[d.actuator_moment, body_ncon],
     )
 
     # scale moments
     wp.launch(
       _transmission_body_moment_scale,
       dim=(d.nworld, m.nacttrnbody, m.nv),
-      inputs=[m.actuator_trntype_body_adr, d.moment_rowadr, ncon],
+      inputs=[m.actuator_trntype_body_adr, d.moment_rowadr, body_ncon],
       outputs=[d.actuator_moment],
     )
 
@@ -4610,7 +4611,7 @@ def _solve_LD_sparse(
   """Computes sparse backsubstitution: x = inv(L'*D*L)*y."""
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   if m.opt.deterministic & DeterminismType.ATOMICS:
-    x_in = x_scratch if x_scratch is not None else wp.empty_like(x)
+    x_in = x_scratch if x_scratch is not None else wp.empty((d.nworld, *x.shape[1:]), dtype=x.dtype, device=x.device)
     wp.launch(
       _solve_LD_sparse_copy(enable_sleep),
       dim=(d.nworld, m.nv),
@@ -4618,7 +4619,7 @@ def _solve_LD_sparse(
       outputs=[x],
     )
     for qLD_updates in reversed(m.qLD_updates):
-      wp.copy(x_in, x)
+      wp.copy(x_in, x, extent=(d.nworld, *x_in.shape[1:]))
       wp.launch(
         _solve_LD_sparse_level(True, enable_sleep, True),
         dim=(d.nworld, qLD_updates.size),
@@ -4632,7 +4633,7 @@ def _solve_LD_sparse(
       outputs=[x],
     )
     for qLD_updates in m.qLD_updates:
-      wp.copy(x_in, x)
+      wp.copy(x_in, x, extent=(d.nworld, *x_in.shape[1:]))
       wp.launch(
         _solve_LD_sparse_level(False, enable_sleep, True),
         dim=(d.nworld, qLD_updates.size),
@@ -6367,7 +6368,7 @@ def tendon(m: Model, d: Data):
   if not m.ntendon:
     return
 
-  d.ten_length.zero_()
+  d.ten_length.zero_(extent=(d.nworld, *d.ten_length.shape[1:]))
   d.ten_J.zero_()
 
   # Cartesian 3D points for geom wrap points

@@ -15,6 +15,8 @@
 
 """Tests for forward dynamics functions."""
 
+from unittest import mock
+
 import mujoco
 import numpy as np
 import warp as wp
@@ -33,6 +35,10 @@ from mujoco_warp import OverflowType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
 from mujoco_warp._src import derivative
+from mujoco_warp._src import island
+from mujoco_warp._src import sleep
+from mujoco_warp._src import solver
+from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src.types import MJ_MAXVAL
 from mujoco_warp._src.types import mat66
@@ -69,6 +75,41 @@ def _oscillator_act_dot(
 
 
 class ForwardTest(parameterized.TestCase):
+  @parameterized.product(split_step=(False, True), integrator=("Euler", "discrete"))
+  def test_sleep_compact_maps_built_once_per_forward(self, split_step, integrator):
+    """Reuse smooth-stage maps; standalone solve must still repair invalid maps."""
+    _, _, m, d = test_data.fixture(
+      xml=f'''<mujoco><option integrator="{integrator}"><flag sleep="enable" island="enable"/></option><worldbody>
+        <geom type="plane" size="10 10 .1"/>
+        <body pos="0 0 .09"><joint type="slide" axis="0 0 1"/><geom type="sphere" size=".1"/></body>
+        <body pos="2 0 1"><joint type="slide" axis="1 0 0"/><geom type="sphere" size=".1"/></body>
+      </worldbody></mujoco>''',
+      nworld=2,
+    )
+    m.tree_sleep_policy.assign(np.array([[types.SleepPolicy.AUTO, types.SleepPolicy.ALWAYS]], dtype=np.int32))
+    if split_step:
+      mjw.step1(m, d)
+    with mock.patch.object(island, "update_active_dofs", wraps=island.update_active_dofs) as rebuild:
+      (mjw.step2 if split_step else mjw.forward)(m, d)
+      self.assertEqual(rebuild.call_count, 1)
+    if split_step:
+      return
+    names = ("ncdof", "dof_cdof", "cdof_dof", "qacc", "qfrc_constraint")
+    expected = {name: getattr(d, name).numpy().copy() for name in names}
+    self.assertTrue(np.all(expected["ncdof"] == 1))
+    d.ncdof.zero_()
+    d.dof_cdof.fill_(-7)
+    d.cdof_dof.fill_(-7)
+    with mock.patch.object(island, "update_active_dofs", wraps=island.update_active_dofs) as rebuild:
+      solver.solve(m, d)
+      self.assertEqual(rebuild.call_count, 1)
+    for name in names:
+      actual = getattr(d, name).numpy()
+      if np.issubdtype(actual.dtype, np.integer):
+        np.testing.assert_array_equal(actual, expected[name])
+      else:
+        np.testing.assert_allclose(actual, expected[name], rtol=2e-5, atol=2e-6)
+
   @parameterized.product(xml=["humanoid/humanoid.xml", "pendula.xml"])
   def test_fwd_velocity(self, xml):
     _, mjd, m, d = test_data.fixture(xml, qvel_noise=0.01, ctrl_noise=0.1)
@@ -3468,6 +3509,82 @@ class DCMotorTest(parameterized.TestCase):
     self.assertTrue(
       np.isinf(d.cfrc_ext.numpy()[0]).all(), "cfrc_ext should remain inf when RNE is not requested and sensors disabled"
     )
+
+  @parameterized.parameters(1, 2)
+  def test_heterogeneous_kinematic_tree(self, nworld):
+    """Verify active robot in heterogeneous composite model matches isolated trajectory."""
+    _, _, m_iso, d_iso = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body name="body_a" pos="0 0 1">
+            <joint name="jnt_a" type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05 .3" mass="1.0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+      nvmax=1,
+    )
+    d_iso.qacc.fill_(wp.inf)
+    for _ in range(20):
+      mjw.step(m_iso, d_iso)
+
+    policy_table = np.tile([int(types.SleepPolicy.AUTO), int(types.SleepPolicy.ALWAYS)], (nworld, 1))
+    _, _, m_comp, d_comp = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option>
+          <flag sleep="enable" island="enable"/>
+        </option>
+        <worldbody>
+          <geom type="plane" size="10 10 .1"/>
+          <body name="body_a" pos="0 0 1">
+            <joint name="jnt_a" type="hinge" axis="0 1 0"/>
+            <geom type="capsule" size=".05 .3" mass="1.0"/>
+          </body>
+          <body name="body_b" pos="2 0 1">
+            <joint name="jnt_b" type="slide" axis="0 0 1"/>
+            <geom type="box" size=".1 .1 .1" mass="2.0"/>
+          </body>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      batch_sizes={"tree_sleep_policy": nworld},
+      nvmax=1,
+    )
+    m_comp.tree_sleep_policy = wp.array(policy_table, dtype=int)
+
+    d_comp.tree_awake.fill_(-1)
+    d_comp.body_awake.fill_(-1)
+    sleep.update_sleep(m_comp, d_comp)
+
+    d_comp.qacc.fill_(wp.inf)
+    for _ in range(20):
+      mjw.step(m_comp, d_comp)
+
+    qpos_iso = d_iso.qpos.numpy()[0]
+    qvel_iso = d_iso.qvel.numpy()[0]
+    qacc_iso = d_iso.qacc.numpy()[0]
+
+    for w in range(nworld):
+      qpos_comp = d_comp.qpos.numpy()[w, :1]
+      qvel_comp = d_comp.qvel.numpy()[w, :1]
+      qacc_comp = d_comp.qacc.numpy()[w, :1]
+
+      np.testing.assert_allclose(qpos_comp, qpos_iso, atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(qvel_comp, qvel_iso, atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(qacc_comp, qacc_iso, atol=1e-5, rtol=1e-5)
+
+      self.assertEqual(d_comp.qpos.numpy()[w, 1], 0.0)
+      self.assertEqual(d_comp.qvel.numpy()[w, 1], 0.0)
+      self.assertEqual(d_comp.qacc.numpy()[w, 1], 0.0)
 
 
 class DiscreteIntegratorTest(parameterized.TestCase):

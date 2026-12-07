@@ -51,6 +51,7 @@ from mujoco_warp._src.warp_util import side_stream
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _SPARSE_BLOCK_CHOLESKY_DIM = types.SPARSE_BLOCK_CHOLESKY_DIM
+BLOCKED_MATRIX_ALIGNMENT = 16
 # Warp 1.21 can leave the triangle that the solves do not read as it is. The imported module's
 # version decides: the installed distribution can be another Warp than the one on the path.
 _CHOLESKY_KEEP_OPPOSITE = util_pkg.check_version("warp-lang>=1.21.0.dev20261121", installed=wp.__version__)
@@ -84,8 +85,15 @@ def _use_multiblock_cholesky(m: types.Model, d: types.Data) -> bool:
     m.nv > _SPARSE_BLOCK_CHOLESKY_DIM
     and not m.M_tile_full
     and m.M_tile_size == types.TILE_SIZE_CHOLESKY_LARGE
-    and d.nworld <= 512
+    and wp.upper_bound(d.nworld) <= 512
   )
+
+
+def validate_blocked_matrix(array):
+  """Check storage alignment required by aligned=True blocked matrix operations."""
+  alignment = BLOCKED_MATRIX_ALIGNMENT
+  if array.size and (array.ptr % alignment or array.strides[0] % alignment or array.strides[1] % alignment):
+    raise ValueError("Blocked Cholesky matrix needs 16-byte base, world and matrix-row strides")
 
 
 def create_inverse_context(m: types.Model, d: types.Data) -> InverseContext:
@@ -184,7 +192,7 @@ def create_solver_context(
     h_tile_is_diag = None
     h_rhs_work = None
 
-  return SolverContext(
+  context = SolverContext(
     Jaref=wp.empty((nworld, njmax), dtype=float),
     search_dot=wp.empty((nworld,), dtype=float),
     done=wp.empty((nworld,), dtype=bool),
@@ -234,6 +242,10 @@ def create_solver_context(
       else None
     ),
   )
+
+  validate_blocked_matrix(context.h)
+  validate_blocked_matrix(context.hfactor)
+  return context
 
 
 @wp.kernel
@@ -320,10 +332,11 @@ def _inertia_scale_tiled(
 
 def launch_inertia_scale(m: types.Model, M: wp.array2d[float], inertia_scale: wp.array[float], d: types.Data | None = None):
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP) and d is not None
+  nworld = d.nworld if d is not None else M.shape[0]
   if not enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
     wp.launch_tiled(
       _inertia_scale_tiled,
-      dim=M.shape[0],
+      dim=nworld,
       inputs=[m.nv, m.M_rownnz, m.M_rowadr, M],
       outputs=[inertia_scale],
       block_dim=smooth.WORLD_SUM_BLOCK,
@@ -333,7 +346,7 @@ def launch_inertia_scale(m: types.Model, M: wp.array2d[float], inertia_scale: wp
     cdof_dof = d.cdof_dof if d is not None else wp.empty((0, 0), dtype=int, device=M.device)
     wp.launch(
       _inertia_scale(enable_sleep),
-      dim=M.shape[0],
+      dim=nworld,
       inputs=[m.nv, m.M_rownnz, m.M_rowadr, M, ncdof, cdof_dof],
       outputs=[inertia_scale],
     )
@@ -2194,7 +2207,11 @@ def _linesearch(m: types.Model, d: types.Data, ctx: SolverContext, tolerance: wp
   # Fuse small dense models, or sparse models with enough CUDA worlds.
   # Sparse compact solves retain the full model's sparse J traversal.
   sc = _sparse_compact(ctx)
-  fuse_jv = m.nv <= 50 and not sc and (not m.is_sparse or (d.qacc.device.is_cuda and d.nworld >= 4 * d.qacc.device.sm_count))
+  fuse_jv = (
+    m.nv <= 50
+    and not sc
+    and (not m.is_sparse or (d.qacc.device.is_cuda and wp.upper_bound(d.nworld) >= 4 * d.qacc.device.sm_count))
+  )
 
   # jv = J @ search (when not fused into iterative kernel), independent of mv below
   jv_stream = None if fuse_jv else side_stream(d.qacc.device)
@@ -6641,6 +6658,20 @@ def _mask_discrete_sleep(m: types.Model, compact: bool) -> bool:
   return not compact and m.opt.integrator == types.IntegratorType.DISCRETE and bool(m.opt.enableflags & types.EnableBit.SLEEP)
 
 
+def _column_view(array: wp.array) -> wp.array:
+  """Expose each world vector as a column while preserving padded world strides."""
+  view = wp.array(
+    ptr=array.ptr,
+    dtype=array.dtype,
+    shape=(*array.shape, 1),
+    strides=(*array.strides, array.strides[-1]),
+    device=array.device,
+    grad=None if array.grad is None else _column_view(array.grad),
+  )
+  view._ref = array
+  return view
+
+
 def _cholesky_factorize_solve(
   m: types.Model,
   d: types.Data,
@@ -6683,14 +6714,14 @@ def _cholesky_factorize_solve(
         inputs=[
           d.ncdof,
           ctx.done,
-          ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
+          _column_view(ctx.grad),
           ctx.h,
           ctx.quad_changed_count,
           ctx.state_changed_count if skip_noflip else ctx.quad_changed_count,
           ctx.hfactor,
         ],
         outputs=[
-          ctx.search.reshape(shape=(d.nworld, m.nv, 1)),
+          _column_view(ctx.search),
           ctx.search_dot,
           ctx.newton_decrement,
         ],
@@ -6700,9 +6731,9 @@ def _cholesky_factorize_solve(
       wp.launch_tiled(
         _update_gradient_cholesky_blocked(types.TILE_SIZE_JTDAJ_DENSE, m.nv_pad, m.nv, compact),
         dim=d.nworld,
-        inputs=[d.ncdof, ctx.done, ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)), ctx.h, ctx.hfactor],
+        inputs=[d.ncdof, ctx.done, _column_view(ctx.grad), ctx.h, ctx.hfactor],
         outputs=[
-          ctx.search.reshape(shape=(d.nworld, m.nv, 1)),
+          _column_view(ctx.search),
           ctx.search_dot,
           ctx.newton_decrement,
         ],
@@ -6734,7 +6765,7 @@ def _cholesky_factorize_solve(
       efm_con=ctx.efm_con,
       sym_stream=sym_stream,
     )
-    sol_out = ctx.h_rhs_work if permuted else ctx.search.reshape(shape=(d.nworld, m.nv, 1))
+    sol_out = ctx.h_rhs_work if permuted else _column_view(ctx.search)
     if ctx.h_col_list is not None:
       if skip_unchanged and ctx.hfactor.ptr == ctx.h.ptr:
         raise ValueError("skip_unchanged requires separate h and hfactor buffers")
@@ -6750,7 +6781,7 @@ def _cholesky_factorize_solve(
         ctx.h_col_list,
         ctx.h_col_cnt,
         ctx.h_rhs_work,
-        ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
+        _column_view(ctx.grad),
         sol_out,
         quad_changed,
         state_changed,
@@ -6767,7 +6798,7 @@ def _cholesky_factorize_solve(
         dim=d.nworld,
         inputs=[
           ctx.done,
-          ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
+          _column_view(ctx.grad),
           ctx.h_rhs_work,
           ctx.h,
           ctx.h_row_mask,
@@ -6790,7 +6821,7 @@ def _cholesky_factorize_solve(
         dim=d.nworld,
         inputs=[
           ctx.done,
-          ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
+          _column_view(ctx.grad),
           ctx.h_rhs_work,
           ctx.h,
           ctx.h_row_mask,
@@ -7038,7 +7069,7 @@ def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = Fals
     m.opt.solver == types.SolverType.NEWTON
     and (
       has_efm_con
-      or (passive.flex_passive_contact(m) and d.naconmax > 0)
+      or (passive.flex_passive_contact(m) and wp.upper_bound(d.naconmax) > 0)
       or (m.has_2d_flex and m.nefmK > 0 and not m.efm_prec_exact and not m.efm_chol_active and not m.M_tile_full)
     )
     and not m.has_non_simple_flex
@@ -7171,8 +7202,8 @@ def eff_solve_newton(
     wp.launch_tiled(
       _cholesky_factorize_solve_blocked(types.TILE_SIZE_JTDAJ_DENSE, m.nv_pad, m.nv),
       dim=d.nworld,
-      inputs=[done, h, rhs.reshape(shape=(d.nworld, m.nv_pad, 1))],
-      outputs=[h, qacc.reshape(shape=(d.nworld, m.nv, 1))],
+      inputs=[done, h, _column_view(rhs)],
+      outputs=[h, _column_view(qacc)],
       block_dim=m.block_dim.update_gradient_cholesky_blocked,
     )
   else:
@@ -7195,7 +7226,7 @@ def eff_solve_newton(
       include_efc=False,
       sym_stream=sym_stream,
     )
-    sol_out = h_rhs_work if permuted else qacc.reshape(shape=(d.nworld, m.nv, 1))
+    sol_out = h_rhs_work if permuted else _column_view(qacc)
     if use_multiblock:
       _factor_solve_cholesky_sparse_tiles_multiblock(
         m,
@@ -7209,7 +7240,7 @@ def eff_solve_newton(
         h_col_list,
         h_col_cnt,
         h_rhs_work,
-        rhs.reshape(shape=(d.nworld, m.nv, 1)),
+        _column_view(rhs),
         sol_out,
       )
     else:
@@ -7908,7 +7939,7 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
       threads_per_group = 1 if elliptic and wp.get_device().is_cpu else _JTDAJ_THREADS_PER_GROUP
       block_dim = threads_per_group if elliptic else mj.block_dim.update_gradient_JTDAJ_sparse
       jtdaj_kernel = _JTDACJ_sparse(sc, cone, max_condim, block_dim, 0, is_discrete, permuted, False)
-      groups_per_world = _jtdaj_groups_per_world(d.nworld, d.njmax, jtdaj_kernel)
+      groups_per_world = _jtdaj_groups_per_world(wp.upper_bound(d.nworld), d.njmax, jtdaj_kernel)
       if bool(m.opt.deterministic & types.DeterminismType.ATOMICS):
         # a group adds the upper triangle over its row support, not over all dofs
         support = mj.max_efc_J_rownnz
@@ -8025,7 +8056,7 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
     dj = ctx.compact_d_full if sc else d
     permuted = _use_h_perm(m, sc)
     inc_kernel = _update_gradient_h_incremental_sparse(sc, 0, permuted, False)
-    slots = _jtdaj_groups_per_world(d.nworld, ctx.quad_changed_ids.shape[1], inc_kernel)
+    slots = _jtdaj_groups_per_world(wp.upper_bound(d.nworld), ctx.quad_changed_ids.shape[1], inc_kernel)
     if det_atomics:
       support = mj.max_efc_J_rownnz
       entries_per_lane = ceil((support * (support + 1) // 2) / _JTDAJ_THREADS_PER_GROUP)
@@ -8052,7 +8083,9 @@ def _update_h_incremental(m: types.Model, d: types.Data, ctx: SolverContext):
   else:
     # two groups per world keep busy iterations at large nworld as fast as one thread per element
     ntri = m.nv * (m.nv + 1) // 2
-    groups = _jtdaj_groups_per_world(d.nworld, ceil(ntri / _JTDAJ_THREADS_PER_GROUP), _update_gradient_h_incremental, 2)
+    groups = _jtdaj_groups_per_world(
+      wp.upper_bound(d.nworld), ceil(ntri / _JTDAJ_THREADS_PER_GROUP), _update_gradient_h_incremental, 2
+    )
     threads_per_world = min(groups * _JTDAJ_THREADS_PER_GROUP, ntri)
     wp.launch(
       _update_gradient_h_incremental,
@@ -8413,7 +8446,7 @@ def _linesearch_update_efc(m: types.Model, d: types.Data) -> bool:
     return False
   # with fewer worlds than SMs, long rows run faster over (nworld, njmax) in _update_efc_force
   device = d.qacc.device
-  return not device.is_cuda or d.nworld >= device.sm_count or d.njmax <= 8 * m.block_dim.linesearch_iterative
+  return not device.is_cuda or wp.upper_bound(d.nworld) >= device.sm_count or d.njmax <= 8 * m.block_dim.linesearch_iterative
 
 
 @wp.kernel(grid_stride=True)
@@ -8442,7 +8475,7 @@ def _megakernel_block_dim(m: types.Model, d: types.Data) -> int:
     return block_dim
   # The blocked factorization above one tile uses more threads: four times as many while such
   # blocks of all worlds are resident at once, twice as many beyond that.
-  if 4 * block_dim * d.nworld <= device.sm_count * _MEGAKERNEL_THREADS_PER_SM:
+  if 4 * block_dim * wp.upper_bound(d.nworld) <= device.sm_count * _MEGAKERNEL_THREADS_PER_SM:
     return 4 * block_dim
   return 2 * block_dim
 
@@ -9156,8 +9189,8 @@ def _solve_megakernel_launch(m: types.Model, d: types.Data, ctx: SolverContext, 
       ctx.newton_decrement,
       ctx.h,
       None if one_tile else ctx.hfactor,
-      None if one_tile else ctx.grad.reshape(shape=(d.nworld, ctx.grad.shape[1], 1)),
-      None if one_tile else ctx.search.reshape(shape=(d.nworld, m.nv, 1)),
+      None if one_tile else _column_view(ctx.grad),
+      None if one_tile else _column_view(ctx.search),
       ctx.quad_changed_ids,
       ctx.quad_changed_count,
       ctx.state_changed_count,
@@ -9197,7 +9230,7 @@ def _solver_iteration(
     # Discrete sleeping needs separate force zeroing before gradient evaluation.
     and not (m.opt.integrator == types.IntegratorType.DISCRETE and (m.opt.enableflags & types.EnableBit.SLEEP))
     and d.qacc.device.is_cuda
-    and d.nworld >= 4 * d.qacc.device.sm_count
+    and wp.upper_bound(d.nworld) >= 4 * d.qacc.device.sm_count
   )
 
   if fuse_constraint_update:
@@ -9577,7 +9610,7 @@ def _warmstart_best(m: types.Model, d: types.Data, ctx: SolverContext, skip: wp.
   """
   # jar at qacc_smooth (into ctx.jv) and at qacc_warmstart (into ctx.Jaref, d.qacc = warmstart)
   if skip is not None:
-    ctx.done.zero_()
+    ctx.done.zero_(extent=(d.nworld, *ctx.done.shape[1:]))
     _init_jaref(m, dataclasses.replace(d, qacc=d.qacc_smooth), dataclasses.replace(ctx, Jaref=ctx.jv), done=ctx.done)
     _init_jaref(m, d, ctx, done=ctx.done)
   else:
@@ -9649,8 +9682,8 @@ def _init_jaref(m: types.Model, d: types.Data, ctx: SolverContext | InverseConte
 
 def update_constraint(m: types.Model, d: types.Data, ctx: SolverContext):
   """Evaluates constraint state, forces, and qfrc_constraint at current d.qacc."""
-  ctx.done.zero_()
-  d.qfrc_constraint.zero_()
+  ctx.done.zero_(extent=(d.nworld, *ctx.done.shape[1:]))
+  d.qfrc_constraint.zero_(extent=(d.nworld, *d.qfrc_constraint.shape[1:]))
   _init_jaref(m, d, ctx, done=ctx.done)
   _update_constraint(m, d, ctx)
 
@@ -10358,7 +10391,7 @@ def solve(
   efm_con: Optional[tuple] = None,
 ):
   if m.nv == 0:
-    d.solver_niter.fill_(0)
+    d.solver_niter.fill_(0, extent=(d.nworld,))
     return
 
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP)
@@ -10366,10 +10399,10 @@ def solve(
     island.update_active_dofs(m, d)
 
   if d.njmax == 0:
-    wp.copy(d.qacc, d.qacc_smooth)
-    d.qfrc_constraint.zero_()
+    wp.copy(d.qacc, d.qacc_smooth, extent=(d.nworld, *d.qacc.shape[1:]))
+    d.qfrc_constraint.zero_(extent=(d.nworld, *d.qfrc_constraint.shape[1:]))
     support.mul_m(m, d, d.efc.Ma, d.qacc)
-    d.solver_niter.fill_(0)
+    d.solver_niter.fill_(0, extent=(d.nworld,))
     if enable_sleep and m.ntree > 1 and not (m.opt.disableflags & types.DisableBit.ISLAND):
       island.compute_island_mapping(m, d)
     return
@@ -10402,6 +10435,8 @@ def _solve(
   efm_con: Optional[tuple] = None,
 ):
   """Finds forces that satisfy constraints."""
+  ctx.grad.zero_(extent=(d.nworld, *ctx.grad.shape[1:]))
+  ctx.ls_exhausted.zero_(extent=(d.nworld,))
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
   if is_discrete:
     d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx, ready=qfrc_smooth_eff_ready))
@@ -10468,7 +10503,7 @@ def _solve(
   if skip is not None and _use_incremental(m, ctx):
     # A new solve computes a new search direction: invalidate the mv/jv reuse
     # left over from the previous solve.
-    ctx.search_unchanged.zero_()
+    ctx.search_unchanged.zero_(extent=(d.nworld, *ctx.search_unchanged.shape[1:]))
 
   if (m.opt.enableflags & types.EnableBit.PRIMALNOSLIP) and m.opt.noslip_iterations > 0:
     _solve_proximal(m, d, ctx, nsolving, compact=compact)
@@ -10500,8 +10535,8 @@ def _solve(
         # Launch per phase while more worlds are solving than the megakernel holds resident: there
         # the separate kernels keep more warps in flight. The loop then runs the rest, and no world
         # waits for the slowest one. The first round is always per phase.
-        capacity = _megakernel_capacity(m, d, ctx) if m.opt.graph_conditional else d.nworld
-        if capacity < d.nworld:
+        capacity = _megakernel_capacity(m, d, ctx) if m.opt.graph_conditional else wp.upper_bound(d.nworld)
+        if capacity < wp.upper_bound(d.nworld):
           waiting = wp.zeros(1, dtype=int)
           _megakernel_round(m, d, ctx, nsolving, waiting, capacity)
           wp.capture_while(
