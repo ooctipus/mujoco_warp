@@ -1020,7 +1020,8 @@ def mul_m(
     M: Input matrix: M @ vec.
   """
   check_skip = skip is not None
-  skip = skip or wp.empty(0, dtype=bool)
+  if skip is None:
+    skip = wp.empty(0, dtype=bool)
 
   if M is None:
     M = d.M
@@ -1147,7 +1148,7 @@ def apply_ft(
 
   # sparse wrenches: a thread per body scatters to its ancestor dofs, zero wrenches cost one load
   if not flg_add:
-    qfrc.zero_()
+    qfrc.zero_(extent=(d.nworld, *qfrc.shape[1:]))
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
     _apply_ft_scatter(m.nv if det_atomics else 0, det_atomics),
@@ -1170,7 +1171,7 @@ def xfrc_accumulate(m: Model, d: Data, qfrc: wp.array2d[float]):
 
 
 @wp.func
-def _decode_pyramid(pyramid: wp.array[float], efc_address: int, mu: vec5, condim: int) -> wp.spatial_vector:
+def _decode_pyramid(njmax_in: int, pyramid: wp.array[float], efc_address: int, mu: vec5, condim: int) -> wp.spatial_vector:
   """Converts pyramid representation to contact force."""
   force = wp.spatial_vector()
 
@@ -1181,8 +1182,14 @@ def _decode_pyramid(pyramid: wp.array[float], efc_address: int, mu: vec5, condim
   force[0] = float(0.0)
   for i in range(condim - 1):
     adr = 2 * i + efc_address
-    dir1 = pyramid[adr]
-    dir2 = pyramid[adr + 1]
+    if adr < njmax_in:
+      dir1 = pyramid[adr]
+    else:
+      dir1 = 0.0
+    if adr + 1 < njmax_in:
+      dir2 = pyramid[adr + 1]
+    else:
+      dir2 = 0.0
     force[0] += dir1 + dir2
     force[i + 1] = (dir1 - dir2) * mu[i]
 
@@ -1206,28 +1213,43 @@ def contact_force_fn(
   contact_id: int,
   to_world_frame: bool,
 ) -> wp.spatial_vector:
-  """Extract 6D force:torque for one contact, in contact frame by default."""
+  """Extract force:torque, or zero for an invalid contact/world/constraint index.
+
+  Array extents bound readable storage. Callers using partially backed reservations
+  must supply views trimmed to their readable contact and world prefixes.
+  """
   force = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-  if contact_id < 0 or contact_id >= wp.min(nacon_in[0], contact_dim_in.shape[0]):
+  if (
+    contact_id < 0
+    or contact_id >= nacon_in[0]
+    or contact_id >= contact_frame_in.shape[0]
+    or contact_id >= contact_friction_in.shape[0]
+    or contact_id >= contact_dim_in.shape[0]
+    or contact_id >= contact_efc_address_in.shape[0]
+    or contact_id >= contact_adhesion_in.shape[0]
+    or contact_efc_address_in.shape[1] == 0
+    or worldid < 0
+    or worldid >= efc_force_in.shape[0]
+  ):
     return force
 
+  njmax = efc_force_in.shape[1]
   condim = contact_dim_in[contact_id]
   efc_address = contact_efc_address_in[contact_id, 0]
+  if (condim != 1 and condim != 3 and condim != 4 and condim != 6) or efc_address < 0 or efc_address >= njmax:
+    return force
 
-  if efc_address >= 0:
-    if opt_cone == ConeType.PYRAMIDAL:
-      force = _decode_pyramid(
-        efc_force_in[worldid],
-        efc_address,
-        contact_friction_in[contact_id],
-        condim,
-      )
-    else:
-      for i in range(condim):
-        force[i] = efc_force_in[worldid, contact_efc_address_in[contact_id, i]]
+  if opt_cone == ConeType.PYRAMIDAL:
+    force = _decode_pyramid(njmax, efc_force_in[worldid], efc_address, contact_friction_in[contact_id], condim)
+  else:
+    for i in range(condim):
+      if i < contact_efc_address_in.shape[1]:
+        address = contact_efc_address_in[contact_id, i]
+        if address >= 0 and address < njmax:
+          force[i] = efc_force_in[worldid, address]
 
-    # report net interface force: solver cone force minus adhesive pull
-    force[0] -= contact_adhesion_in[contact_id]
+  # report net interface force: solver cone force minus adhesive pull
+  force[0] -= contact_adhesion_in[contact_id]
 
   if to_world_frame:
     # Transform both top and bottom parts of spatial vector by the full contact frame matrix
@@ -1261,8 +1283,8 @@ def contact_force_kernel(
 
   contactid = contact_ids[tid]
 
-  if contactid < 0 or contactid >= wp.min(nacon_in[0], contact_worldid_in.shape[0]):
-    out[tid] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  out[tid] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  if contactid < 0 or contactid >= nacon_in[0] or contactid >= contact_worldid_in.shape[0]:
     return
 
   worldid = contact_worldid_in[contactid]
@@ -1284,6 +1306,9 @@ def contact_force_kernel(
 
 def contact_force(m: Model, d: Data, contact_ids: wp.array[int], to_world_frame: bool, force: wp.array[wp.spatial_vector]):
   """Compute forces for contacts in Data.
+
+  Invalid contact/world/constraint indices produce zero. Array descriptors must
+  cover readable storage; use live-prefix views for partially backed reservations.
 
   Args:
     m: The model containing kinematic and dynamic information (device).

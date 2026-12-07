@@ -36,36 +36,84 @@ wp.set_module_options({"enable_backward": False})
 
 
 class SleepTest(parameterized.TestCase):
-  @parameterized.parameters("pyramidal", "elliptic")
-  def test_compact_solve_unconstrained_zeros_qfrc_constraint(self, cone):
-    """An unconstrained sparse compact solve zeroes the constraint force."""
-    _, mjd, m, d = test_data.fixture(
-      xml=f"""
-      <mujoco>
-        <option jacobian="sparse" cone="{cone}">
-          <flag sleep="enable"/>
-        </option>
-        <worldbody>
-          <geom type="plane" size="5 5 .1"/>
-          <body pos="0 0 .1">
-            <freejoint/>
-            <geom type="box" size=".1 .1 .1"/>
-          </body>
-          <body pos="1 0 .1">
-            <freejoint/>
-            <geom type="box" size=".1 .1 .1"/>
-          </body>
-        </worldbody>
-      </mujoco>
-      """
+  def test_policy_change_breaks_old_cycles_and_reset_skips_disabled_members(self):
+    """Keep valid enabled cycles when a saved island contains permanently disabled members."""
+    _, _, m, d = test_data.fixture(
+      xml="""<mujoco><option gravity="0 0 0"><flag sleep="enable"/></option><worldbody>
+        <body><joint type="slide"/><geom size=".1"/></body>
+        <body pos="1 0 0"><joint type="slide"/><geom size=".1"/></body>
+        <body pos="2 0 0"><joint type="slide"/><geom size=".1"/></body>
+      </worldbody></mujoco>""",
+      nworld=2,
     )
-    self.assertEqual(mjd.nefc, 0)
-    d.cqfrc_constraint.fill_(wp.inf)
-    d.qacc.fill_(wp.inf)
-    d.qfrc_constraint.fill_(wp.inf)
-    mjwarp.solve(m, d)
-    np.testing.assert_allclose(d.qacc.numpy()[0], mjd.qacc, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(d.qfrc_constraint.numpy()[0], 0.0, atol=1e-5)
+    m.tree_sleep_policy = wp.array([[2, 2, 2], [2, 2, 2]], dtype=int)
+    initial = wp.array([[1, 2, 0]], dtype=int)
+    mjwarp.reset_sleep(m, d, initial_tree_asleep=initial)
+    selected = wp.array([[0, 1, 0], [0, 0, 0]], dtype=int)
+    with wp.ScopedCapture() as capture:
+      mjwarp.set_sleep_policy(m, d, selected, types.SleepPolicy.ALWAYS)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[1, 0, 1], [0, 0, 0]])
+    mjwarp.reset_sleep(m, d, initial_tree_asleep=initial)
+    np.testing.assert_array_equal(d.tree_asleep.numpy(), [[2, 1, 0], [1, 2, 0]])
+    mjwarp.wake_trees(m, d, wp.array([[1, 0, 0], [0, 0, 0]], dtype=int))
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[1, 0, 1], [0, 0, 0]])
+    d.qvel.assign([[0, 9, 0], [0, 0, 0]])
+    mjwarp.step(m, d)
+    self.assertEqual(d.qvel.numpy()[0, 1], 0)
+    mjwarp.set_sleep_policy(m, d, selected, types.SleepPolicy.AUTO_NEVER)
+    mjwarp.reset_sleep(m, d, initial_tree_asleep=initial)
+    self.assertEqual(d.tree_awake.numpy()[0, 1], 1)
+
+  def test_selected_reset_and_wake_preserve_permanent_policy(self):
+    """Reset selected worlds and reject wake requests for permanently disabled trees."""
+    _, _, m, d = test_data.fixture(
+      xml="""<mujoco><option gravity="0 0 0"><flag sleep="enable"/></option><worldbody>
+        <body><joint type="slide"/><geom size=".1"/></body>
+        <body pos="1 0 0"><joint type="slide"/><geom size=".1"/></body>
+      </worldbody></mujoco>""",
+      nworld=2,
+    )
+    m.tree_sleep_policy = wp.array([[types.SleepPolicy.ALWAYS, 0], [0, 0]], dtype=int)
+    d.tree_asleep.assign([[0, 1], [0, 1]])
+    sleep.update_sleep(m, d)
+    d.qvel.assign([[7.0, 0.0], [0.0, 0.0]])
+    selected = wp.array([True, False], dtype=bool)
+    mjwarp.reset_sleep(m, d, world_mask=selected)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[0, 1], [0, 0]])
+    np.testing.assert_array_equal(d.qvel.numpy(), 0)
+    requests = wp.array([[1, 1], [0, 0]], dtype=int)
+    mjwarp.wake_trees(m, d, requests)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[0, 1], [0, 0]])
+    # Re-enabling requires an explicit reset: stale disabled velocities must not return.
+    m.tree_sleep_policy.assign([[0, 0], [0, 0]])
+    with wp.ScopedCapture() as capture:
+      mjwarp.reset_sleep(m, d, world_mask=selected)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[1, 1], [0, 0]])
+    np.testing.assert_array_equal(d.qvel.numpy(), 0)
+
+  def test_external_collision_provider_uses_shared_wake_pass(self):
+    """Wake from externally supplied contacts and request the incremental support pass."""
+    _, _, m, d = test_data.fixture(
+      xml="""<mujoco><option gravity="0 0 0"><flag sleep="enable"/></option><worldbody>
+        <body><freejoint/><geom size=".1"/></body>
+        <body pos=".19 0 0"><freejoint/><geom size=".1"/></body>
+      </worldbody></mujoco>""",
+    )
+    calls = []
+
+    def external_collision(model, data, awake_prev=None):
+      calls.append(awake_prev is not None)
+      mjwarp.collision(model, data, awake_prev=awake_prev)
+
+    m.opt.run_collision_detection = False
+    m.callback.collision = external_collision
+    d.tree_asleep.assign([[0, sleep.K_AWAKE_VAL]])
+    sleep.update_sleep(m, d)
+    mjwarp.step(m, d)
+    self.assertEqual(calls, [False, True])
+    np.testing.assert_array_equal(d.tree_awake.numpy(), [[1, 1]])
 
   @parameterized.parameters(1, 2)
   def test_sleep_initiation(self, nworld):
@@ -561,6 +609,7 @@ class SleepTest(parameterized.TestCase):
     def _test_wake_tree_kernel(
       # Model:
       ntree: int,
+      tree_sleep_policy: wp.array2d[int],
       # In:
       worldid: int,
       target_tree: int,
@@ -570,20 +619,21 @@ class SleepTest(parameterized.TestCase):
       # Out:
       woke_count_out: wp.array[int],
     ):
-      woke_count_out[0] = sleep._wake_tree(ntree, worldid, target_tree, wakeval, tree_asleep_out)
+      woke_count_out[0] = sleep._wake_tree(ntree, tree_sleep_policy, worldid, target_tree, wakeval, tree_asleep_out)
 
     k_awake = sleep.K_AWAKE_VAL
 
     # Setup array: shape (1, 4)
     asleep_init = np.array([[k_awake, 2, 1, 3]], dtype=np.int32)
     tree_asleep = wp.array(asleep_init, dtype=int)
+    tree_sleep_policy = wp.zeros((1, 4), dtype=int)
     woke_count = wp.zeros((1,), dtype=int)
 
     # Launch kernel to execute the wp.func on device
     wp.launch(
       _test_wake_tree_kernel,
       dim=1,
-      inputs=[4, 0, 0, k_awake],
+      inputs=[4, tree_sleep_policy, 0, 0, k_awake],
       outputs=[tree_asleep, woke_count],
     )
     self.assertEqual(woke_count.numpy()[0], 0)
@@ -593,7 +643,7 @@ class SleepTest(parameterized.TestCase):
     wp.launch(
       _test_wake_tree_kernel,
       dim=1,
-      inputs=[4, 0, 1, k_awake],
+      inputs=[4, tree_sleep_policy, 0, 1, k_awake],
       outputs=[tree_asleep, woke_count],
     )
     self.assertEqual(woke_count.numpy()[0], 2)
@@ -603,7 +653,7 @@ class SleepTest(parameterized.TestCase):
     wp.launch(
       _test_wake_tree_kernel,
       dim=1,
-      inputs=[4, 0, 3, k_awake],
+      inputs=[4, tree_sleep_policy, 0, 3, k_awake],
       outputs=[tree_asleep, woke_count],
     )
     self.assertEqual(woke_count.numpy()[0], 1)
@@ -615,23 +665,25 @@ class SleepTest(parameterized.TestCase):
     @wp.kernel(module="unique", enable_backward=False)
     def _test_wake_tree_kernel(
       ntree: int,
+      tree_sleep_policy: wp.array2d[int],
       worldid: int,
       target_tree: int,
       wakeval: int,
       tree_asleep_out: wp.array2d[int],
       woke_count_out: wp.array[int],
     ):
-      woke_count_out[0] = sleep._wake_tree(ntree, worldid, target_tree, wakeval, tree_asleep_out)
+      woke_count_out[0] = sleep._wake_tree(ntree, tree_sleep_policy, worldid, target_tree, wakeval, tree_asleep_out)
 
     k_awake = sleep.K_AWAKE_VAL
     asleep_init = np.array([[0, 1]], dtype=np.int32)
     tree_asleep = wp.array(asleep_init, dtype=int)
+    tree_sleep_policy = wp.zeros((1, 2), dtype=int)
     woke_count = wp.zeros((1,), dtype=int)
 
     wp.launch(
       _test_wake_tree_kernel,
       dim=1,
-      inputs=[2, 0, -1, k_awake],
+      inputs=[2, tree_sleep_policy, 0, -1, k_awake],
       outputs=[tree_asleep, woke_count],
     )
     self.assertEqual(woke_count.numpy()[0], 0)

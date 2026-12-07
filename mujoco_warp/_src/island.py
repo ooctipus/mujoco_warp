@@ -843,7 +843,7 @@ def direct_dsu(m: types.Model, d: types.Data, island_parent: wp.array2d[int], sk
   # device keeps one block per world, since extra chunks would mostly launch past the
   # active prefix; a small batch with a long prefix is split until there is resident work.
   max_chunks = max(1, -(-d.njmax // _DSU_MIN_CHUNK))
-  nchunk = min(max(1, -(-_DSU_TARGET_BLOCKS // d.nworld)), max_chunks)
+  nchunk = min(max(1, -(-_DSU_TARGET_BLOCKS // wp.upper_bound(d.nworld))), max_chunks)
   chunk_size = -(-d.njmax // nchunk)
   skip_worlds = skip_no_sleep and bool(m.opt.enableflags & EnableBit.SLEEP)
   if skip_worlds:
@@ -1672,6 +1672,7 @@ def _compact_dofs_builder(warn_overflow: int, has_woke: bool = False, check_over
     nvmax_pad_in: int,
     # In:
     woke_in: wp.array[int],
+    world_mask: wp.array[bool],
     # Data out:
     ncdof_out: wp.array[int],
     dof_cdof_out: wp.array2d[int],
@@ -1679,6 +1680,8 @@ def _compact_dofs_builder(warn_overflow: int, has_woke: bool = False, check_over
     overflow_out: wp.array[int],
   ):
     worldid = wp.tid()
+    if world_mask and not world_mask[worldid]:
+      return
     if wp.static(has_woke):
       if woke_in[0] == 0:
         return
@@ -1726,6 +1729,7 @@ def update_active_dofs(
   d: types.Data,
   woke: wp.array | None = None,
   check_overflow: bool = True,
+  world_mask: wp.array | None = None,
 ):
   """Rebuild the compaction maps (dof_cdof / cdof_dof) from tree_awake."""
   has_woke = woke is not None
@@ -1733,6 +1737,7 @@ def update_active_dofs(
   wp.launch(
     _compact_dofs_builder(int(m.opt.warn_overflow), has_woke, check_overflow),
     dim=(d.nworld,),
-    inputs=[m.ntree, m.tree_dofadr, m.tree_dofnum, d.tree_awake, d.nvmax, d.nvmax_pad, woke_arr],
+    inputs=[m.ntree, m.tree_dofadr, m.tree_dofnum, d.tree_awake, d.nvmax, d.nvmax_pad, woke_arr, world_mask],
     outputs=[d.ncdof, d.dof_cdof, d.cdof_dof, d.overflow],
+    block_dim=32,
   )

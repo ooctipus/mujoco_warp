@@ -1496,7 +1496,7 @@ def advance(
     outputs=[d.qpos],
   )
   if qvel_end is not None:
-    wp.copy(d.qvel, qvel_end)
+    wp.copy(d.qvel, qvel_end, extent=(d.nworld, *d.qvel.shape[1:]))
     qvel_in = qvel_end
 
   # compute whole-flex awake mask once for rod twist transport and flex plasticity
@@ -1720,7 +1720,11 @@ def advance(
   if sleep_enabled:
     nslept = sleep.sleep(m, d)
     can_capture_on_slept = m.opt.graph_conditional and m.nflex == 0 and not m.has_fluid
-    cfrc_int_in = wp.empty_like(d.cfrc_int) if can_capture_on_slept else None
+    cfrc_int_in = (
+      wp.empty((d.nworld, *d.cfrc_int.shape[1:]), dtype=d.cfrc_int.dtype, device=d.cfrc_int.device)
+      if can_capture_on_slept
+      else None
+    )
 
     def _on_slept():
       fwd_velocity(m, d, cfrc_int_in=cfrc_int_in)
@@ -1731,7 +1735,7 @@ def advance(
     else:
       _on_slept()
 
-  wp.copy(d.qacc_warmstart, d.qacc)
+  wp.copy(d.qacc_warmstart, d.qacc, extent=(d.nworld, *d.qacc_warmstart.shape[1:]))
 
 
 @cache_kernel
@@ -1817,7 +1821,7 @@ def euler(m: Model, d: Data):
     qacc = wp.empty((d.nworld, m.nv), dtype=float)
 
     # Compute damping derivative
-    damp_deriv = wp.empty((d.nworld, m.nv), dtype=float)
+    damp_deriv = wp.empty((d.nworld, m.nv), dtype=float, device=d.qpos.device)
     wp.launch(
       _compute_damping_deriv(enable_sleep),
       dim=(d.nworld, m.nv),
@@ -1841,11 +1845,11 @@ def euler(m: Model, d: Data):
     # Copy M on awake trees, add damping to the diagonal, and factor-solve. factor_solve_i factors
     # each block per-block (packed dense and/or sparse LDL); the scratch qLD matches d.qLD.
     if enable_sleep:
-      M = wp.empty_like(d.M)
+      M = wp.empty((d.nworld, *d.M.shape[1:]), dtype=d.M.dtype, device=d.M.device)
       smooth.copy_M_awake(m, d, M)
     else:
       M = wp.clone(d.M)
-    qLD = wp.empty_like(d.qLD)
+    qLD = wp.empty((d.nworld, *d.qLD.shape[1:]), dtype=d.qLD.dtype, device=d.qpos.device)
     qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
     wp.launch(
       _euler_damp_qfrc(enable_sleep),
@@ -2115,40 +2119,40 @@ def rungekutta4(m: Model, d: Data):
     )
     _rk_accumulate(m, d, b, qvel_stage, qvel_rk, qacc_rk, act_dot_rk)
 
-  wp.copy(d.qpos, qpos_t0)
-  wp.copy(d.qvel, qvel_t0)
-  wp.copy(d.time, time_t0)
+  wp.copy(d.qpos, qpos_t0, extent=(d.nworld, *d.qpos.shape[1:]))
+  wp.copy(d.qvel, qvel_t0, extent=(d.nworld, *d.qvel.shape[1:]))
+  wp.copy(d.time, time_t0, extent=(d.nworld, *d.time.shape[1:]))
 
   # last stage's acceleration, the most recent solve: warm start for the next step
   qacc_last = wp.clone(d.qacc)
 
   # d.act_dot keeps the last stage's value, as in mj_RungeKutta
   if m.na:
-    wp.copy(d.act, act_t0)
+    wp.copy(d.act, act_t0, extent=(d.nworld, *d.act.shape[1:]))
 
   if actuator_length_t0 is not None:
-    wp.copy(d.actuator_length, actuator_length_t0)
+    wp.copy(d.actuator_length, actuator_length_t0, extent=(d.nworld, *d.actuator_length.shape[1:]))
   if actuator_velocity_t0 is not None:
-    wp.copy(d.actuator_velocity, actuator_velocity_t0)
+    wp.copy(d.actuator_velocity, actuator_velocity_t0, extent=(d.nworld, *d.actuator_velocity.shape[1:]))
 
   if ten_length_t0 is not None:
-    wp.copy(d.ten_length, ten_length_t0)
+    wp.copy(d.ten_length, ten_length_t0, extent=(d.nworld, *d.ten_length.shape[1:]))
     wp.copy(d.ten_J, ten_J_t0)
 
   if flexvert_xpos_t0 is not None:
-    wp.copy(d.flexvert_xpos, flexvert_xpos_t0)
+    wp.copy(d.flexvert_xpos, flexvert_xpos_t0, extent=(d.nworld, *d.flexvert_xpos.shape[1:]))
     if flexnode_xpos_t0 is not None:
-      wp.copy(d.flexnode_xpos, flexnode_xpos_t0)
-    wp.copy(d.cdof, cdof_t0)
-    wp.copy(d.subtree_com, subtree_com_t0)
+      wp.copy(d.flexnode_xpos, flexnode_xpos_t0, extent=(d.nworld, *d.flexnode_xpos.shape[1:]))
+    wp.copy(d.cdof, cdof_t0, extent=(d.nworld, *d.cdof.shape[1:]))
+    wp.copy(d.subtree_com, subtree_com_t0, extent=(d.nworld, *d.subtree_com.shape[1:]))
     if xquat_t0 is not None:
-      wp.copy(d.xquat, xquat_t0)
+      wp.copy(d.xquat, xquat_t0, extent=(d.nworld, *d.xquat.shape[1:]))
 
   advance(m, d, qacc_rk, qvel_rk, act_dot_rk, check_badqacc=False)
 
   # effective acceleration of the step (RK weighted combination)
-  wp.copy(d.qacc, qacc_rk)
-  wp.copy(d.qacc_warmstart, qacc_last)
+  wp.copy(d.qacc, qacc_rk, extent=(d.nworld, *d.qacc.shape[1:]))
+  wp.copy(d.qacc_warmstart, qacc_last, extent=(d.nworld, *d.qacc_warmstart.shape[1:]))
 
 
 @cache_kernel
@@ -2930,7 +2934,7 @@ def implicit(m: Model, d: Data):
     implicit_qlu(m, d, free_block=free_block)
 
     # Factorize and solve: qacc = qLU \ Ma
-    qacc = wp.empty((d.nworld, m.nv), dtype=float)
+    qacc = wp.empty((d.nworld, m.nv), dtype=float, device=d.qpos.device)
     smooth.factor_solve_lu(m, d, d.qLU, qacc, d.efc.Ma)
     implicit_free_body(m, d, free_block, d.efc.Ma, qacc, solve=True)
     advance(m, d, qacc)
@@ -2940,7 +2944,7 @@ def implicit(m: Model, d: Data):
     enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
     # qDeriv is in M-structure; the scratch qLD matches d.qLD (per-block).
     qDeriv = wp.empty((d.nworld, m.nC), dtype=float)
-    qLD = wp.empty_like(d.qLD)
+    qLD = wp.empty((d.nworld, *d.qLD.shape[1:]), dtype=d.qLD.dtype, device=d.qpos.device)
     qLDiagInv = wp.empty((d.nworld, m.nv), dtype=float)
     # free-body blocks keep their damping derivatives; their rows of qDeriv are reset to M below
     free_block = wp.empty((d.nworld, m.body_freeadr.size), dtype=mat66)
@@ -3030,7 +3034,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
       if m.opt.graph_conditional and m.opt.broadphase == BroadphaseType.NXN:
 
         def finish_wake():
-          wp.copy(ctx.awake_prev, d.body_awake)
+          wp.copy(ctx.awake_prev, d.body_awake, extent=(d.nworld, m.nbody))
           sleep.update_sleep(m, d)
           collision_driver.collision(m, d, ctx=ctx, awake_prev=ctx.awake_prev, sort_contacts=False)
 
@@ -3043,7 +3047,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
       # Sort once after both passes. The second pass only appends contacts, and sorting allocates
       # scratch buffers, which CUDA conditional bodies do not support.
       if (
-        d.naconmax > 0
+        wp.upper_bound(d.naconmax) > 0
         and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.CONTACT))
         and (m.opt.deterministic & DeterminismType.CONTACTS)
       ):
@@ -3145,7 +3149,7 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
   ``fwd_position``. Keep it false when equality waking may have changed the active trees.
   """
   if m.opt.disableflags & DisableBit.ACTUATION:
-    d.actuator_velocity.zero_()
+    d.actuator_velocity.zero_(extent=(d.nworld, *d.actuator_velocity.shape[1:]))
   else:
     wp.launch(
       _actuator_velocity,
@@ -3751,9 +3755,9 @@ def _qfrc_actuator_gravcomp_limits(gravity_enabled: bool):
 def fwd_actuation(m: Model, d: Data):
   """Actuation-dependent computations."""
   if not m.nactuator or (m.opt.disableflags & DisableBit.ACTUATION):
-    d.act_dot.zero_()
-    d.qfrc_actuator.zero_()
-    d.actuator_force.zero_()
+    d.act_dot.zero_(extent=(d.nworld, *d.act_dot.shape[1:]))
+    d.qfrc_actuator.zero_(extent=(d.nworld, *d.qfrc_actuator.shape[1:]))
+    d.actuator_force.zero_(extent=(d.nworld, *d.actuator_force.shape[1:]))
   else:
     # read delayed ctrl (or direct copy if no delay)
     if m.nhistory > 0:
@@ -3849,7 +3853,7 @@ def fwd_actuation(m: Model, d: Data):
       )
 
     # TODO(team): optimize performance
-    d.qfrc_actuator.zero_()
+    d.qfrc_actuator.zero_(extent=(d.nworld, *d.qfrc_actuator.shape[1:]))
     wp.launch(
       _qfrc_actuator(m.nv if det_atomics else 0, det_atomics),
       dim=(d.nworld, m.nactuator),
@@ -3963,7 +3967,7 @@ def _energy_pos(m: Model, d: Data, skip_sensor: bool = False):
     if m.sensor_e_potential == 0 or (m.opt.disableflags & DisableBit.SENSOR) or skip_sensor:  # not computed by sensor
       sensor.energy_pos(m, d)
   else:
-    d.energy.zero_()
+    d.energy.zero_(extent=(d.nworld, *d.energy.shape[1:]))
 
 
 def _energy_vel(m: Model, d: Data, skip_sensor: bool = False):
@@ -3977,7 +3981,7 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
 
   fwd_position(m, d, factorize=False)
   if not skip_sensor:
-    d.sensordata.zero_()
+    d.sensordata.zero_(extent=(d.nworld, *d.sensordata.shape[1:]))
     sensor.sensor_pos(m, d)
   _energy_pos(m, d, skip_sensor)
 
@@ -3997,8 +4001,8 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
-    wp.copy(d.qacc, d.qacc_smooth)
-    d.solver_niter.zero_()
+    wp.copy(d.qacc, d.qacc_smooth, extent=(d.nworld, *d.qacc.shape[1:]))
+    d.solver_niter.zero_(extent=(d.nworld,))
   if m.opt.run_rne_postconstraint or (
     not skip_sensor and not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint
   ):
@@ -4044,7 +4048,7 @@ def step1(m: Model, d: Data):
   """Advance simulation in two phases: before input is set by user."""
   check_discrete(m)
   fwd_position(m, d, factorize=not smooth.skip_qacc_smooth(m, d))
-  d.sensordata.zero_()
+  d.sensordata.zero_(extent=(d.nworld, *d.sensordata.shape[1:]))
   sensor.sensor_pos(m, d)
 
   _energy_pos(m, d)
@@ -4069,8 +4073,8 @@ def step2(m: Model, d: Data):
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
-    wp.copy(d.qacc, d.qacc_smooth)
-    d.solver_niter.zero_()
+    wp.copy(d.qacc, d.qacc_smooth, extent=(d.nworld, *d.qacc.shape[1:]))
+    d.solver_niter.zero_(extent=(d.nworld,))
   if m.opt.run_rne_postconstraint or (not (m.opt.disableflags & DisableBit.SENSOR) and m.sensor_rne_postconstraint):
     smooth.rne_postconstraint(m, d)
   sensor.sensor_acc(m, d, skip_rne_postconstraint=True)

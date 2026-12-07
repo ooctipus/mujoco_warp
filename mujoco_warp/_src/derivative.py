@@ -1091,10 +1091,12 @@ def deriv_rne_vel(m: Model, d: Data, out: wp.array2d[float]):
 
   # Backward pass: accumulate Dcfrcbody from children to parents
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
-  Dcfrcbody_in = wp.empty_like(Dcfrcbody) if det_atomics else Dcfrcbody
+  Dcfrcbody_in = (
+    wp.empty((d.nworld, *Dcfrcbody.shape[1:]), dtype=Dcfrcbody.dtype, device=Dcfrcbody.device) if det_atomics else Dcfrcbody
+  )
   for body_tree in reversed(m.body_tree):
     if det_atomics:
-      wp.copy(Dcfrcbody_in, Dcfrcbody)
+      wp.copy(Dcfrcbody_in, Dcfrcbody, extent=(d.nworld, *Dcfrcbody_in.shape[1:]))
     wp.launch(
       deriv_rne_cfrcbody_backward(enable_sleep, det_atomics),
       dim=(d.nworld, body_tree.size, m.nv),
@@ -1746,7 +1748,7 @@ def _free_body_block(enable_sleep: bool = False):
     # In:
     qDeriv_in: wp.array2d[float],
     ntendon_damped: int,
-    actuator_vel_in: wp.array2d[float],
+    vel_in: wp.array2d[float],
     # Out:
     block_out: wp.array2d[mat66],
   ):
@@ -1778,8 +1780,8 @@ def _free_body_block(enable_sleep: bool = False):
     timestep = opt_timestep[worldid % opt_timestep.shape[0]]
 
     # Restore actuator off-diagonal pairs dropped by diagonal-only M.
-    for actid in range(actuator_vel_in.shape[1]):
-      vel = actuator_vel_in[worldid, actid]
+    for actid in range(vel_in.shape[1]):
+      vel = vel_in[worldid, actid]
       if vel == 0.0:
         continue
       rowadr = moment_rowadr_in[worldid, actid]
@@ -1878,7 +1880,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
   vel = None
   if actuation or not (m.opt.disableflags & DisableBit.DAMPER):
     # TODO(team): only clear elements not set by _qderiv_actuator_passive
-    out.zero_()
+    out.zero_(extent=(d.nworld, *out.shape[1:]))
     if actuation:
       if m.nhistory > 0:
         ctrl = wp.empty((d.nworld, m.nu), dtype=float)
@@ -1975,7 +1977,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float], free_block: Opti
     if enable_sleep:
       smooth.copy_M_awake(m, d, out)
     else:
-      wp.copy(out, d.M)
+      wp.copy(out, d.M, extent=(d.nworld, *out.shape[1:]))
 
   tendon_damper = m.ntendon > 0 and not (m.opt.disableflags & DisableBit.DAMPER)
   if tendon_damper:
@@ -5027,11 +5029,11 @@ def eff_build(m: Model, d: Data):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
 
-  d.efm_c.zero_()
-  d.efm_ca.zero_()
-  d.efm_diag.zero_()
-  d.efm_ts.zero_()
-  d.efm_as.zero_()
+  d.efm_c.zero_(extent=(d.nworld, *d.efm_c.shape[1:]))
+  d.efm_ca.zero_(extent=(d.nworld, *d.efm_ca.shape[1:]))
+  d.efm_diag.zero_(extent=(d.nworld, *d.efm_diag.shape[1:]))
+  d.efm_ts.zero_(extent=(d.nworld, *d.efm_ts.shape[1:]))
+  d.efm_as.zero_(extent=(d.nworld, *d.efm_as.shape[1:]))
 
   if m.nflex > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
     passive.flex_hessian(m, d)
@@ -5222,7 +5224,7 @@ def eff_shift(m: Model, d: Data):
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
 
-  d.efm_diag.zero_()
+  d.efm_diag.zero_(extent=(d.nworld, *d.efm_diag.shape[1:]))
 
   wp.launch(
     _eff_diag_stiff,
@@ -5409,7 +5411,7 @@ def eff_shift(m: Model, d: Data):
       outputs=[d.efm_c],
     )
 
-  d.efm_fluid.zero_()
+  d.efm_fluid.zero_(extent=(d.nworld, *d.efm_fluid.shape[1:]))
   if m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
     wp.launch(
       _qderiv_ellipsoid_fluid(det_atomics),
@@ -5481,7 +5483,7 @@ def eff_actuation(m: Model, d: Data):
   else:
     ctrl = d.ctrl
 
-  d.efm_ca.zero_()
+  d.efm_ca.zero_(extent=(d.nworld, *d.efm_ca.shape[1:]))
   det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
   wp.launch(
     _eff_actuator_actuation(m.nv if det_atomics else 0, bool(m.opt.disableactuator), det_atomics),
@@ -6192,7 +6194,7 @@ def eff_prec(
       if m.efm0_disjoint_trees:
         smooth.solve_LD(m, d, d.qHLD, d.qHDiagInv, res, vec, x_scratch=x_scratch)
       else:
-        wp.copy(res, vec)
+        wp.copy(res, vec, extent=(d.nworld, *res.shape[1:]))
         wp.launch(
           _eff_zero_efm0_dofs,
           dim=(d.nworld, m.nefm0dof),
@@ -6312,7 +6314,7 @@ def eff_prec(
 
     # res must not alias vec: the twist and covered solves below read vec after res is written
     if not (m.efm_all_covered_or_twist and has_rod_twist):
-      wp.copy(res, vec)
+      wp.copy(res, vec, extent=(d.nworld, *res.shape[1:]))
       wp.launch(
         _eff_zero_covered_dofs,
         dim=(d.nworld, m.nefmdof),
@@ -6389,7 +6391,7 @@ def eff_prec(
 
     rhs = wp.clone(vec) if res.ptr == vec.ptr else vec
     if res.ptr != rhs.ptr:
-      wp.copy(res, rhs)
+      wp.copy(res, rhs, extent=(d.nworld, *res.shape[1:]))
     wp.launch(
       _eff_zero_covered_dofs,
       dim=(d.nworld, m.nefmdof),

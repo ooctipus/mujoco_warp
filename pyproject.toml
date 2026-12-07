@@ -30,7 +30,7 @@ dependencies = [
     "etils[epath]",
     "mujoco-core>=4.0.0",
     "numpy",
-    "warp-lang>=1.15",
+    "warp-lang>=1.17",
 ]
 
 [[tool.uv.index]]
@@ -45,12 +45,10 @@ explicit = true
 [[tool.uv.index]]
 name = "mujoco"
 url = "https://py.mujoco.org/"
+explicit = true
 
 [tool.uv.sources]
 warp-lang = {index = "nvidia"}
-mujoco-core = {index = "mujoco"}
-mujoco-studio = {index = "mujoco"}
-mujoco-studio-wasm = {index = "mujoco"}
 
 [project.optional-dependencies]
 # mjwarp-viewer and mjwarp-record
