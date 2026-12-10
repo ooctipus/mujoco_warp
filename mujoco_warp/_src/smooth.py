@@ -251,13 +251,12 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
     xanchor_out: wp.array2d[wp.vec3],
     xaxis_out: wp.array2d[wp.vec3],
   ):
-    blockid, selfid = wp.tid()
+    worldid, blockid, selfid = wp.tid()
 
     # a thread block holds whole groups of lanes, and a lane reads the other lanes of its group
     ngroup = lane_in.shape[0] // wp.static(group)
     groupadr = selfid - selfid % wp.static(group)
     groupid = blockid * wp.static(nblockgroup) + selfid // wp.static(group)
-    worldid = groupid // ngroup
     laneid = (groupid % ngroup) * wp.static(group) + selfid % wp.static(group)
 
     lane = lane_in[laneid]
@@ -265,7 +264,7 @@ def _kinematics_lanes(group: int, nblockgroup: int, nround: int, enable_sleep: b
     jntid = lane[1]
 
     # lanes that pad a group or the last block, or whose tree is asleep, only exchange poses
-    active = bodyid >= 0 and worldid < qpos_in.shape[0]
+    active = bodyid >= 0 and groupid < ngroup
     if wp.static(enable_sleep):
       if active:
         if body_mocapid[body_rootid[bodyid]] < 0 and _tree_asleep(tree_awake_in, worldid, body_treeid[bodyid]):
@@ -674,11 +673,11 @@ def _kinematics_lanes_launch(m: Model, d: Data):
   enable_sleep = bool(m.opt.enableflags & EnableBit.SLEEP)
   for lanes in m.kinematics_lanes:
     # a thread block holds whole groups
-    ngroup = d.nworld * lanes.lane.shape[0] // lanes.group
+    ngroup = lanes.lane.shape[0] // lanes.group
     nblockgroup = max(m.block_dim.kinematics_lanes // lanes.group, 1)
     wp.launch_tiled(
       _kinematics_lanes(lanes.group, nblockgroup, lanes.ancestorid.shape[0], enable_sleep),
-      dim=(ngroup + nblockgroup - 1) // nblockgroup,
+      dim=(d.nworld, (ngroup + nblockgroup - 1) // nblockgroup),
       inputs=[
         m.qpos0,
         m.body_rootid,

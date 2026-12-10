@@ -16,6 +16,7 @@
 """Tests for smooth dynamics functions."""
 
 import contextlib
+import dataclasses
 from unittest import mock
 
 import mujoco
@@ -517,6 +518,20 @@ class SmoothTest(parameterized.TestCase):
           self.assertTrue(np.isinf(arr[world][~jnt_awake]).all())
       if nworld == 2:
         self.assertFalse(np.allclose(xquat[0][body_awake], xquat[1][body_awake]))
+
+        if d.qpos.device.is_cuda:
+          count, source = wp.CountParameter(nworld), wp.zeros(1, dtype=int)
+          execution = dataclasses.replace(d, nworld=count)
+          with wp.ScopedCapture(record_launches=True) as capture:
+            wp.capture_update_counts([count], [source])
+            smooth._kinematics_lanes_launch(m, execution)
+          for live in (0, 1, nworld, 1):
+            source.fill_(live)
+            d.xanchor.fill_(-7.0)
+            wp.capture_launch(capture.graph)
+            actual = d.xanchor.numpy()
+            np.testing.assert_allclose(actual[:live, jnt_awake], xanchor[:live, jnt_awake], rtol=1e-5, atol=1e-5)
+            np.testing.assert_array_equal(actual[live:], -7.0)
 
   @parameterized.named_parameters(_tree_cases())
   def test_com_pos(self, model):

@@ -118,15 +118,20 @@ class CollisionAllocationTest(parameterized.TestCase):
       with wp.ScopedCapture(record_allocations=True) as discovery:
         context = create_collision_context(candidates)
       requests = wp.capture_get_allocations(discovery.graph)
-      self.assertLen(requests, 3)
-      for request in requests:
+      self.assertLen(requests, 4)
+      self.assertEqual(requests[3].shape, (1,))
+      for request in requests[:3]:
         self.assertIs(request.shape[0], candidates)
         self.assertIsNot(request.shape[0], ccd)
-      arrays = tuple(wp.empty((11,), dtype=request.dtype) for request in requests)
+      arrays = tuple(
+        wp.empty(tuple(wp.upper_bound(axis) for axis in request.shape), dtype=request.dtype) for request in requests
+      )
       with wp.ScopedCapture(allocation_bindings=tuple(zip(requests, arrays, strict=True))):
         context = create_collision_context(candidates)
       for supplied, actual in zip(
-        arrays, (context.collision_pair, context.collision_pairid, context.collision_worldid), strict=True
+        arrays,
+        (context.collision_pair, context.collision_pairid, context.collision_worldid, context.ncollision_inc),
+        strict=True,
       ):
         self.assertIs(actual, supplied)
 
@@ -145,16 +150,17 @@ class CollisionAllocationTest(parameterized.TestCase):
     with (
       wp.ScopedDevice("cpu"),
       mock.patch.object(collision_convex, "ccd_kernel_builder", return_value=object()),
-      mock.patch.object(collision_convex, "_ccd_grid_size", return_value=2),
+      mock.patch.object(collision_convex, "ccd_grid_size", return_value=2),
       mock.patch.object(wp, "launch") as launch,
     ):
       candidates, ccd = wp.CountParameter(11), wp.CountParameter(11)
       data = mock.Mock(naconmax=candidates, naccdmax=ccd, ncollision=wp.zeros(1, dtype=int))
       pairs = [(geom1, geom2)]
+      context = create_collision_context(11)
       with wp.ScopedCapture(record_allocations=True) as discovery:
-        collision_convex.convex_narrowphase(model, data, mock.Mock(), pairs)
+        collision_convex.convex_narrowphase(model, data, context, pairs)
       requests = wp.capture_get_allocations(discovery.graph)
-      self.assertLen(requests, 18)
+      self.assertLen(requests, 19)
       for request in requests[1:]:
         self.assertIs(request.shape[0], ccd)
         self.assertIsNot(request.shape[0], candidates)
@@ -165,8 +171,9 @@ class CollisionAllocationTest(parameterized.TestCase):
       arrays = tuple(
         wp.empty(tuple(wp.upper_bound(axis) for axis in request.shape), dtype=request.dtype) for request in requests
       )
+      context = create_collision_context(11)
       with wp.ScopedCapture(allocation_bindings=tuple(zip(requests, arrays, strict=True))) as final:
-        collision_convex.convex_narrowphase(model, data, mock.Mock(), pairs)
+        collision_convex.convex_narrowphase(model, data, context, pairs)
       arguments = launch.call_args.kwargs["inputs"]
       self.assertTrue(all(any(argument is array for argument in arguments) for array in arrays))
       counter = arrays[0]

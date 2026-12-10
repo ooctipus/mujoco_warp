@@ -6034,8 +6034,8 @@ def _factor_solve_cholesky_sparse_tiles_multiblock(
   ntiles = m.nv_pad // m.M_tile_size
   col_k = _cholesky_sparse_col_update(m.M_tile_size, h_row_mask.shape[2], skip_unchanged, skip_noflip)
   panel_k = _cholesky_sparse_panel_tiles(m.M_tile_size, skip_unchanged, skip_noflip)
-  max_col = max(32, 512 // d.nworld)
-  max_panel = max(32, 256 // d.nworld)
+  max_col = max(32, 512 // max(1, wp.upper_bound(d.nworld)))
+  max_panel = max(32, 256 // max(1, wp.upper_bound(d.nworld)))
   for tk in range(ntiles - 1, -1, -1):
     cg = min(tk + 1, max_col)
     wp.launch_tiled(
@@ -6943,7 +6943,7 @@ def _add_discrete_metric_h(
     outputs=[h],
   )
   if m.nefmK > 0:
-    lanes = 32 if (m.nv > types.CHOLESKY_LARGE_DIM and d.nworld <= 512) else 1
+    lanes = 32 if (m.nv > types.CHOLESKY_LARGE_DIM and wp.upper_bound(d.nworld) <= 512) else 1
     wp.launch(
       _add_efmK_metric_dense(lanes, enable_sleep, permuted),
       dim=(d.nworld, m.nv, lanes),
