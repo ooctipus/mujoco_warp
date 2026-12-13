@@ -415,7 +415,7 @@ def _fused_newton_tiled_kernel(nv: int, nv_pad: int, njmax: int, warmstart: bool
 
 
 @event_scope
-def solve_fused(m: types.Model, d: types.Data):
+def solve_fused(m: types.Model, d: types.Data, block_dim: int = _BLOCK_DIM):
   """Run the Newton solve of :func:`solver.solve` with one fused block per world."""
   from . import smooth  # noqa: PLC0415
 
@@ -457,5 +457,5 @@ def solve_fused(m: types.Model, d: types.Data):
       *scratch,
     ],
     outputs=[d.qacc, d.efc.Ma, d.efc.force, d.efc.state, d.qfrc_constraint, d.solver_niter],
-    block_dim=_BLOCK_DIM,
+    block_dim=block_dim,
   )
