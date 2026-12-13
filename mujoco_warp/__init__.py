@@ -95,6 +95,7 @@ from mujoco_warp._src.smooth import subtree_vel as subtree_vel
 from mujoco_warp._src.smooth import tendon as tendon
 from mujoco_warp._src.smooth import transmission as transmission
 from mujoco_warp._src.solver import solve as solve
+from mujoco_warp._src.solver_fused import set_fused_solve as set_fused_solve
 from mujoco_warp._src.support import contact_force as contact_force
 from mujoco_warp._src.support import get_state as get_state
 from mujoco_warp._src.support import jac as jac

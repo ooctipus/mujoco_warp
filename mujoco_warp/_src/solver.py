@@ -6027,6 +6027,12 @@ def solve(m: types.Model, d: types.Data):
       island.compute_island_mapping(m, d)
     return
 
+  from . import solver_fused  # noqa: PLC0415
+
+  if solver_fused.supports_fused_solve(m, d):
+    solver_fused.solve_fused(m, d)
+    return
+
   if enable_sleep and m.opt.integrator != types.IntegratorType.DISCRETE:
     solve_compact(m, d)
     if m.opt.noslip_iterations > 0:
