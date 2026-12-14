@@ -47,8 +47,6 @@ name = "mujoco"
 url = "https://py.mujoco.org/"
 
 [tool.uv.sources]
-warp-lang = {index = "nvidia"}
-mujoco-core = {index = "mujoco"}
 mujoco-studio = {index = "mujoco"}
 mujoco-studio-wasm = {index = "mujoco"}
 
